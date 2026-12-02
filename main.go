@@ -17,6 +17,11 @@ import (
 
 	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
+	"github.com/l7-loadbalancer/discovery"
+	dnsdisc "github.com/l7-loadbalancer/discovery/dns"
+	dockerdisc "github.com/l7-loadbalancer/discovery/docker"
+	k8sdisc "github.com/l7-loadbalancer/discovery/kubernetes"
+	staticdisc "github.com/l7-loadbalancer/discovery/static"
 	"github.com/l7-loadbalancer/inference"
 	"github.com/l7-loadbalancer/proxy"
 )
@@ -144,6 +149,12 @@ func main() {
 	defer healthCancel()
 	router.HealthMonitor().Start(healthCtx)
 
+	// ── Initialize optional discovery manager ─────
+	discMgr := buildDiscoveryManager(cfg, reg)
+	if err := discMgr.Start(healthCtx); err != nil {
+		log.Printf("[main] WARN: discovery manager start error: %v", err)
+	}
+
 	// ── HTTP server with timeouts ─────────────────
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -181,8 +192,9 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.GracefulShutdownTimeout)
 	defer cancel()
 
-	// Stop health probing.
+	// Stop discovery & health probing.
 	healthCancel()
+	discMgr.Stop()
 	router.HealthMonitor().Stop()
 
 	// Drain HTTP connections.
@@ -194,6 +206,68 @@ func main() {
 	engine.Shutdown()
 
 	log.Println("[main] shutdown complete")
+}
+
+func buildDiscoveryManager(cfg *config.Config, reg *backend.Registry) *discovery.Manager {
+	mgr := discovery.NewManager(reg, cfg.AllowPrivateBackends)
+	if cfg.Discovery.Static.Enabled && cfg.Discovery.Static.FilePath != "" {
+		mgr.AddProvider(staticdisc.NewProvider(cfg.Discovery.Static.FilePath, cfg.Discovery.Static.WatchInterval))
+	}
+	if cfg.Discovery.Docker.Enabled {
+		p, err := dockerdisc.NewProvider(dockerdisc.Config{
+			Host:           cfg.Discovery.Docker.Host,
+			ResyncInterval: cfg.Discovery.Docker.ResyncInterval,
+		}, nil)
+		if err != nil {
+			log.Printf("[main] WARN: docker discovery disabled: %v", err)
+		} else {
+			mgr.AddProvider(p)
+		}
+	}
+	if cfg.Discovery.DNS.Enabled && len(cfg.Discovery.DNS.Targets) > 0 {
+		targets := make([]dnsdisc.Target, 0, len(cfg.Discovery.DNS.Targets))
+		for _, t := range cfg.Discovery.DNS.Targets {
+			targets = append(targets, dnsdisc.Target{
+				Name:        t.Name,
+				Host:        t.Host,
+				RecordType:  t.RecordType,
+				SRVService:  t.SRVService,
+				SRVProto:    t.SRVProto,
+				Port:        t.Port,
+				Scheme:      t.Scheme,
+				Weight:      t.Weight,
+				HealthPath:  t.HealthPath,
+				Region:      t.Region,
+				Zone:        t.Zone,
+				Description: t.Description,
+			})
+		}
+		mgr.AddProvider(dnsdisc.NewProvider(dnsdisc.Config{
+			Targets:           targets,
+			RefreshInterval:   cfg.Discovery.DNS.RefreshInterval,
+			LookupTimeout:     cfg.Discovery.DNS.LookupTimeout,
+			RetainStaleOnFail: cfg.Discovery.DNS.RetainStaleOnFail,
+			StaleTTL:          cfg.Discovery.DNS.StaleTTL,
+		}, nil))
+	}
+	if cfg.Discovery.Kubernetes.Enabled {
+		p, err := k8sdisc.NewProvider(k8sdisc.Config{
+			Kubeconfig:     cfg.Discovery.Kubernetes.Kubeconfig,
+			Namespaces:     cfg.Discovery.Kubernetes.Namespaces,
+			LabelSelector:  cfg.Discovery.Kubernetes.LabelSelector,
+			ServiceNames:   cfg.Discovery.Kubernetes.ServiceNames,
+			PortName:       cfg.Discovery.Kubernetes.PortName,
+			Scheme:         cfg.Discovery.Kubernetes.Scheme,
+			HealthPath:     cfg.Discovery.Kubernetes.HealthPath,
+			ResyncInterval: cfg.Discovery.Kubernetes.ResyncInterval,
+		}, nil)
+		if err != nil {
+			log.Printf("[main] WARN: kubernetes discovery disabled: %v", err)
+		} else {
+			mgr.AddProvider(p)
+		}
+	}
+	return mgr
 }
 
 // parseEnvBackends parses "name=url,name=url,..." into backend configs.

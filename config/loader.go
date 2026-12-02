@@ -95,6 +95,38 @@ type YAMLConfig struct {
 		MetricStaleAfter *time.Duration `yaml:"metric_stale_after"`
 		DrainTimeout     *time.Duration `yaml:"drain_timeout"`
 	} `yaml:"capacity"`
+
+	Discovery *struct {
+		Static *struct {
+			Enabled       *bool          `yaml:"enabled"`
+			FilePath      *string        `yaml:"file_path"`
+			WatchInterval *time.Duration `yaml:"watch_interval"`
+		} `yaml:"static"`
+		Docker *struct {
+			Enabled        *bool          `yaml:"enabled"`
+			Host           *string        `yaml:"host"`
+			ResyncInterval *time.Duration `yaml:"resync_interval"`
+		} `yaml:"docker"`
+		Kubernetes *struct {
+			Enabled        *bool          `yaml:"enabled"`
+			Kubeconfig     *string        `yaml:"kubeconfig"`
+			Namespaces     []string       `yaml:"namespaces"`
+			LabelSelector  *string        `yaml:"label_selector"`
+			ServiceNames   []string       `yaml:"service_names"`
+			PortName       *string        `yaml:"port_name"`
+			Scheme         *string        `yaml:"scheme"`
+			HealthPath     *string        `yaml:"health_path"`
+			ResyncInterval *time.Duration `yaml:"resync_interval"`
+		} `yaml:"kubernetes"`
+		DNS *struct {
+			Enabled           *bool          `yaml:"enabled"`
+			RefreshInterval   *time.Duration `yaml:"refresh_interval"`
+			LookupTimeout     *time.Duration `yaml:"lookup_timeout"`
+			RetainStaleOnFail *bool          `yaml:"retain_stale_on_fail"`
+			StaleTTL          *time.Duration `yaml:"stale_ttl"`
+			Targets           []DNSTarget    `yaml:"targets"`
+		} `yaml:"dns"`
+	} `yaml:"discovery"`
 }
 
 // LoadFromYAML reads a YAML configuration file and overlays any explicitly set
@@ -316,6 +348,80 @@ func applyYAML(cfg *Config, yc *YAMLConfig) {
 		}
 		if yc.Capacity.DrainTimeout != nil {
 			cfg.Capacity.DrainTimeout = *yc.Capacity.DrainTimeout
+		}
+	}
+
+	if yc.Discovery != nil {
+		if yc.Discovery.Static != nil {
+			if yc.Discovery.Static.Enabled != nil {
+				cfg.Discovery.Static.Enabled = *yc.Discovery.Static.Enabled
+			}
+			if yc.Discovery.Static.FilePath != nil {
+				cfg.Discovery.Static.FilePath = *yc.Discovery.Static.FilePath
+			}
+			if yc.Discovery.Static.WatchInterval != nil {
+				cfg.Discovery.Static.WatchInterval = *yc.Discovery.Static.WatchInterval
+			}
+		}
+		if yc.Discovery.Docker != nil {
+			if yc.Discovery.Docker.Enabled != nil {
+				cfg.Discovery.Docker.Enabled = *yc.Discovery.Docker.Enabled
+			}
+			if yc.Discovery.Docker.Host != nil {
+				cfg.Discovery.Docker.Host = *yc.Discovery.Docker.Host
+			}
+			if yc.Discovery.Docker.ResyncInterval != nil {
+				cfg.Discovery.Docker.ResyncInterval = *yc.Discovery.Docker.ResyncInterval
+			}
+		}
+		if yc.Discovery.Kubernetes != nil {
+			if yc.Discovery.Kubernetes.Enabled != nil {
+				cfg.Discovery.Kubernetes.Enabled = *yc.Discovery.Kubernetes.Enabled
+			}
+			if yc.Discovery.Kubernetes.Kubeconfig != nil {
+				cfg.Discovery.Kubernetes.Kubeconfig = *yc.Discovery.Kubernetes.Kubeconfig
+			}
+			if len(yc.Discovery.Kubernetes.Namespaces) > 0 {
+				cfg.Discovery.Kubernetes.Namespaces = append([]string(nil), yc.Discovery.Kubernetes.Namespaces...)
+			}
+			if yc.Discovery.Kubernetes.LabelSelector != nil {
+				cfg.Discovery.Kubernetes.LabelSelector = *yc.Discovery.Kubernetes.LabelSelector
+			}
+			if len(yc.Discovery.Kubernetes.ServiceNames) > 0 {
+				cfg.Discovery.Kubernetes.ServiceNames = append([]string(nil), yc.Discovery.Kubernetes.ServiceNames...)
+			}
+			if yc.Discovery.Kubernetes.PortName != nil {
+				cfg.Discovery.Kubernetes.PortName = *yc.Discovery.Kubernetes.PortName
+			}
+			if yc.Discovery.Kubernetes.Scheme != nil {
+				cfg.Discovery.Kubernetes.Scheme = *yc.Discovery.Kubernetes.Scheme
+			}
+			if yc.Discovery.Kubernetes.HealthPath != nil {
+				cfg.Discovery.Kubernetes.HealthPath = *yc.Discovery.Kubernetes.HealthPath
+			}
+			if yc.Discovery.Kubernetes.ResyncInterval != nil {
+				cfg.Discovery.Kubernetes.ResyncInterval = *yc.Discovery.Kubernetes.ResyncInterval
+			}
+		}
+		if yc.Discovery.DNS != nil {
+			if yc.Discovery.DNS.Enabled != nil {
+				cfg.Discovery.DNS.Enabled = *yc.Discovery.DNS.Enabled
+			}
+			if yc.Discovery.DNS.RefreshInterval != nil {
+				cfg.Discovery.DNS.RefreshInterval = *yc.Discovery.DNS.RefreshInterval
+			}
+			if yc.Discovery.DNS.LookupTimeout != nil {
+				cfg.Discovery.DNS.LookupTimeout = *yc.Discovery.DNS.LookupTimeout
+			}
+			if yc.Discovery.DNS.RetainStaleOnFail != nil {
+				cfg.Discovery.DNS.RetainStaleOnFail = *yc.Discovery.DNS.RetainStaleOnFail
+			}
+			if yc.Discovery.DNS.StaleTTL != nil {
+				cfg.Discovery.DNS.StaleTTL = *yc.Discovery.DNS.StaleTTL
+			}
+			if len(yc.Discovery.DNS.Targets) > 0 {
+				cfg.Discovery.DNS.Targets = append([]DNSTarget(nil), yc.Discovery.DNS.Targets...)
+			}
 		}
 	}
 }

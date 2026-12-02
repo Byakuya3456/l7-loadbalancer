@@ -111,6 +111,61 @@ type Config struct {
 
 	// Capacity configures capacity-aware metric freshness and drain defaults.
 	Capacity CapacityConfig `json:"capacity"`
+
+	// Discovery configures optional service discovery providers.
+	Discovery DiscoveryConfig `json:"discovery"`
+}
+
+// DiscoveryConfig configures Static YAML, Docker, Kubernetes, and DNS discovery.
+type DiscoveryConfig struct {
+	Static struct {
+		Enabled       bool          `json:"enabled"`
+		FilePath      string        `json:"file_path"`
+		WatchInterval time.Duration `json:"watch_interval"`
+	} `json:"static"`
+
+	Docker struct {
+		Enabled        bool          `json:"enabled"`
+		Host           string        `json:"host"`
+		ResyncInterval time.Duration `json:"resync_interval"`
+	} `json:"docker"`
+
+	Kubernetes struct {
+		Enabled        bool          `json:"enabled"`
+		Kubeconfig     string        `json:"kubeconfig"`
+		Namespaces     []string      `json:"namespaces"`
+		LabelSelector  string        `json:"label_selector"`
+		ServiceNames   []string      `json:"service_names"`
+		PortName       string        `json:"port_name"`
+		Scheme         string        `json:"scheme"`
+		HealthPath     string        `json:"health_path"`
+		ResyncInterval time.Duration `json:"resync_interval"`
+	} `json:"kubernetes"`
+
+	DNS struct {
+		Enabled           bool          `json:"enabled"`
+		RefreshInterval   time.Duration `json:"refresh_interval"`
+		LookupTimeout     time.Duration `json:"lookup_timeout"`
+		RetainStaleOnFail bool          `json:"retain_stale_on_fail"`
+		StaleTTL          time.Duration `json:"stale_ttl"`
+		Targets           []DNSTarget   `json:"targets"`
+	} `json:"dns"`
+}
+
+// DNSTarget defines a DNS discovery entry.
+type DNSTarget struct {
+	Name        string `json:"name" yaml:"name"`
+	Host        string `json:"host" yaml:"host"`
+	RecordType  string `json:"record_type" yaml:"record_type"`
+	SRVService  string `json:"srv_service" yaml:"srv_service"`
+	SRVProto    string `json:"srv_proto" yaml:"srv_proto"`
+	Port        int    `json:"port" yaml:"port"`
+	Scheme      string `json:"scheme" yaml:"scheme"`
+	Weight      int    `json:"weight" yaml:"weight"`
+	HealthPath  string `json:"health_path" yaml:"health_path"`
+	Region      string `json:"region" yaml:"region"`
+	Zone        string `json:"zone" yaml:"zone"`
+	Description string `json:"description" yaml:"description"`
 }
 
 // RoutingConfig configures routing algorithms and topology awareness.

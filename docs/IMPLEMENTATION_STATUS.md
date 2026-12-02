@@ -1,8 +1,8 @@
 # Implementation Status
 
-**Current Branch:** `feature/advanced-routing`  
-**Current Milestone Completed:** M3 — Backend Lifecycle & Advanced Routing  
-**Next Milestone:** M4 — Static, Docker, DNS & Kubernetes Discovery  
+**Current Branch:** `feature/service-discovery`  
+**Current Milestone Completed:** M4 — Static, Docker, DNS & Kubernetes Discovery  
+**Next Milestone:** M5 — Security, Admin API & Prometheus Observability  
 **Last Updated:** 2026-12-02
 
 | Milestone | Name | Status | Tests | Benchmarks | Notes |
@@ -11,7 +11,7 @@
 | M1 | Unified Backend Registry | ✅ Done | `backend`, `config`, `inference`, `proxy` PASS | `RR: 80.6µs`, `AI-Mock: 77.4µs` | Lock-free `atomic.Pointer[BackendSnapshot]`, 4-plane separation, >15 backends supported with <=15 ONNX candidate selection |
 | M2 | Health Monitoring & Circuit Breakers | ✅ Done | `backend`, `config`, `inference`, `proxy` PASS | `RR: 62.4µs`, `AI-Mock: 99.3µs` | Active HTTP probe worker pool, bounded rolling passive window, per-backend `CLOSED`/`OPEN`/`HALF_OPEN` circuit breakers |
 | M3 | Backend Lifecycle & Advanced Routing | ✅ Done | `backend`, `config`, `inference`, `proxy`, `routing` PASS | `RR: 101.0µs`, `AI-Mock: 105.6µs` | Graceful draining with WS/hijack tracking, capacity scoring, smooth WRR, least-conns, bounded affinity, topology awareness |
-| M4 | Static, Docker, DNS & Kubernetes Discovery | ⏳ Pending | — | — | |
+| M4 | Static, Docker, DNS & Kubernetes Discovery | ✅ Done | `discovery` (+ all packages) PASS | `RR: 174.5µs`, `AI-Mock: 110.6µs` | Unified `DiscoveryManager`, Static YAML watch/reload, Docker opt-in labels, DNS A/AAAA/SRV w/ stale retention, K8s `EndpointSlice` list/watch |
 | M5 | Security, Admin API & Prometheus | ⏳ Pending | — | — | |
 | M6 | AI Operational Intelligence | ⏳ Pending | — | — | |
 | M7 | Production Deployment, Docs & Benchmarks | ⏳ Pending | — | — | Will include Grafana k6 simulated load test suite |
