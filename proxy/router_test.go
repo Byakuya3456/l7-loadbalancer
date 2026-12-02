@@ -370,3 +370,58 @@ func TestRouter_Over15BackendsAndDynamicDisable(t *testing.T) {
 		}
 	}
 }
+
+func TestRouter_CircuitBreakerOpensOnBackendCrashAndReroutes(t *testing.T) {
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	deadURL := deadSrv.URL
+	deadSrv.Close() // Simulate crashed backend
+
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Backend", "live")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer liveSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.EnableAIRouting = false
+	cfg.Backends = []config.Backend{
+		{Name: "dead", URL: deadURL},
+		{Name: "live", URL: liveSrv.URL},
+	}
+	cfg.CircuitBreakers = config.CircuitBreakerConfig{
+		Enabled:             true,
+		ConsecutiveFailures: 2,
+		OpenDuration:        30 * time.Second,
+		HalfOpenMaxProbes:   1,
+	}
+
+	router, err := NewRouter(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Send several requests so the dead backend hits 2 failures and opens its breaker.
+	for i := 0; i < 4; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+	}
+
+	snap := router.Registry().Snapshot()
+	deadID := snap.ByName["dead"][0].ID
+	if router.Breakers().State(deadID) != backend.CircuitOpen {
+		t.Fatalf("dead backend breaker state = %s, want OPEN", router.Breakers().State(deadID))
+	}
+
+	// Subsequent requests must route only to live backend.
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Header().Get("X-Backend") != "live" {
+			t.Fatalf("request %d: code=%d backend=%q, want 200/live", i, w.Code, w.Header().Get("X-Backend"))
+		}
+	}
+}

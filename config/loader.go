@@ -53,6 +53,28 @@ type YAMLConfig struct {
 		ShadowModeMaxAge     *int    `yaml:"shadow_mode_max_age"`
 		ShadowModeMaxBackups *int    `yaml:"shadow_mode_max_backups"`
 	} `yaml:"observability"`
+
+	Health *struct {
+		ActiveEnabled          *bool          `yaml:"active_enabled"`
+		Interval               *time.Duration `yaml:"interval"`
+		Timeout                *time.Duration `yaml:"timeout"`
+		Path                   *string        `yaml:"path"`
+		FailureThreshold       *int           `yaml:"failure_threshold"`
+		RecoveryThreshold      *int           `yaml:"recovery_threshold"`
+		PassiveEnabled         *bool          `yaml:"passive_enabled"`
+		PassiveWindow          *time.Duration `yaml:"passive_window"`
+		PassiveErrorThreshold  *float64       `yaml:"passive_error_threshold"`
+		PassiveMinSamples      *int           `yaml:"passive_min_samples"`
+		PassiveLatencyDegraded *time.Duration `yaml:"passive_latency_degraded"`
+		ProbeConcurrency       *int           `yaml:"probe_concurrency"`
+	} `yaml:"health"`
+
+	CircuitBreakers *struct {
+		Enabled             *bool          `yaml:"enabled"`
+		ConsecutiveFailures *int           `yaml:"consecutive_failures"`
+		OpenDuration        *time.Duration `yaml:"open_duration"`
+		HalfOpenMaxProbes   *int           `yaml:"half_open_max_probes"`
+	} `yaml:"circuit_breakers"`
 }
 
 // LoadFromYAML reads a YAML configuration file and overlays any explicitly set
@@ -178,6 +200,60 @@ func applyYAML(cfg *Config, yc *YAMLConfig) {
 		}
 		if yc.Observability.ShadowModeMaxBackups != nil {
 			cfg.ShadowModeMaxBackups = *yc.Observability.ShadowModeMaxBackups
+		}
+	}
+
+	if yc.Health != nil {
+		if yc.Health.ActiveEnabled != nil {
+			cfg.Health.ActiveEnabled = *yc.Health.ActiveEnabled
+		}
+		if yc.Health.Interval != nil {
+			cfg.Health.Interval = *yc.Health.Interval
+		}
+		if yc.Health.Timeout != nil {
+			cfg.Health.Timeout = *yc.Health.Timeout
+		}
+		if yc.Health.Path != nil {
+			cfg.Health.Path = *yc.Health.Path
+		}
+		if yc.Health.FailureThreshold != nil {
+			cfg.Health.FailureThreshold = *yc.Health.FailureThreshold
+		}
+		if yc.Health.RecoveryThreshold != nil {
+			cfg.Health.RecoveryThreshold = *yc.Health.RecoveryThreshold
+		}
+		if yc.Health.PassiveEnabled != nil {
+			cfg.Health.PassiveEnabled = *yc.Health.PassiveEnabled
+		}
+		if yc.Health.PassiveWindow != nil {
+			cfg.Health.PassiveWindow = *yc.Health.PassiveWindow
+		}
+		if yc.Health.PassiveErrorThreshold != nil {
+			cfg.Health.PassiveErrorThreshold = *yc.Health.PassiveErrorThreshold
+		}
+		if yc.Health.PassiveMinSamples != nil {
+			cfg.Health.PassiveMinSamples = *yc.Health.PassiveMinSamples
+		}
+		if yc.Health.PassiveLatencyDegraded != nil {
+			cfg.Health.PassiveLatencyDegraded = *yc.Health.PassiveLatencyDegraded
+		}
+		if yc.Health.ProbeConcurrency != nil {
+			cfg.Health.ProbeConcurrency = *yc.Health.ProbeConcurrency
+		}
+	}
+
+	if yc.CircuitBreakers != nil {
+		if yc.CircuitBreakers.Enabled != nil {
+			cfg.CircuitBreakers.Enabled = *yc.CircuitBreakers.Enabled
+		}
+		if yc.CircuitBreakers.ConsecutiveFailures != nil {
+			cfg.CircuitBreakers.ConsecutiveFailures = *yc.CircuitBreakers.ConsecutiveFailures
+		}
+		if yc.CircuitBreakers.OpenDuration != nil {
+			cfg.CircuitBreakers.OpenDuration = *yc.CircuitBreakers.OpenDuration
+		}
+		if yc.CircuitBreakers.HalfOpenMaxProbes != nil {
+			cfg.CircuitBreakers.HalfOpenMaxProbes = *yc.CircuitBreakers.HalfOpenMaxProbes
 		}
 	}
 }

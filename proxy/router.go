@@ -3,9 +3,11 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -166,6 +168,8 @@ type Router struct {
 	engine    *inference.LayaEngine
 	cfg       *config.Config
 	registry  *backend.Registry
+	breakers  *backend.CircuitBreakerManager
+	health    *backend.HealthMonitor
 	proxyPool sync.Map // map[string]*BackendProxy keyed by backend ID
 	rrCounter atomic.Uint64
 	Metrics   RouterMetrics
@@ -207,10 +211,15 @@ func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg
 	if reg == nil {
 		return nil, fmt.Errorf("registry must not be nil")
 	}
+	breakers := backend.NewCircuitBreakerManager(cfg.CircuitBreakers, reg)
+	health := backend.NewHealthMonitor(cfg.Health, reg, breakers)
+
 	r := &Router{
 		engine:   engine,
 		cfg:      cfg,
 		registry: reg,
+		breakers: breakers,
+		health:   health,
 	}
 
 	snap := reg.Snapshot()
@@ -229,6 +238,16 @@ func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg
 // Registry returns the underlying backend Registry.
 func (r *Router) Registry() *backend.Registry {
 	return r.registry
+}
+
+// Breakers returns the per-backend CircuitBreakerManager.
+func (r *Router) Breakers() *backend.CircuitBreakerManager {
+	return r.breakers
+}
+
+// HealthMonitor returns the active/passive HealthMonitor.
+func (r *Router) HealthMonitor() *backend.HealthMonitor {
+	return r.health
 }
 
 func (r *Router) getOrCreateProxy(b *backend.Backend) (*BackendProxy, error) {
@@ -315,8 +334,24 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if r.breakers != nil && !r.breakers.AllowRequest(selected.ID) {
+		selected = r.firstAllowedFallback(snap, selected.ID)
+		if selected == nil {
+			http.Error(w, "Service Unavailable: circuit open", http.StatusServiceUnavailable)
+			return
+		}
+		if selected.Name == "quarantine" {
+			r.Metrics.SecurityBlocks.Add(1)
+			http.Error(w, "403 Forbidden: Blocked by AI Security Policy", http.StatusForbidden)
+			return
+		}
+	}
+
 	bp, err := r.getOrCreateProxy(selected)
 	if err != nil {
+		if r.health != nil {
+			r.health.RecordOutcome(selected.ID, 0, 0, err)
+		}
 		r.proxyErrorHandler(w, req, err)
 		return
 	}
@@ -327,7 +362,26 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		defer selected.Counters.ActiveConnections.Add(-1)
 	}
 
-	bp.Proxy.ServeHTTP(w, req)
+	rec := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+	start := time.Now()
+	bp.Proxy.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if r.health != nil {
+		r.health.RecordOutcome(selected.ID, rec.statusCode, elapsed, rec.proxyErr)
+	}
+}
+
+func (r *Router) firstAllowedFallback(snap *backend.BackendSnapshot, excludeID string) *backend.Backend {
+	for _, b := range snap.Eligible {
+		if b.ID == excludeID {
+			continue
+		}
+		if r.breakers == nil || r.breakers.AllowRequest(b.ID) {
+			return b
+		}
+	}
+	return nil
 }
 
 // selectBackend uses AI inference over <= 15 ranked candidates when enabled and
@@ -440,9 +494,39 @@ func searchString(s, substr string) bool {
 	return false
 }
 
+// statusRecorder captures upstream HTTP status codes and transport errors
+// while preserving Flusher and Hijacker interfaces for streaming/WebSockets.
+type statusRecorder struct {
+	http.ResponseWriter
+	statusCode int
+	proxyErr   error
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.statusCode = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := s.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
+}
+
 // proxyErrorHandler handles backend connection failures.
 func (r *Router) proxyErrorHandler(w http.ResponseWriter, req *http.Request, err error) {
 	log.Printf("[proxy] backend error: %v", err)
+	if rec, ok := w.(*statusRecorder); ok {
+		rec.proxyErr = err
+		rec.statusCode = http.StatusServiceUnavailable
+	}
 	http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 }
 

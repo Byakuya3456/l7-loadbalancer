@@ -96,6 +96,36 @@ type Config struct {
 	ShadowModeMaxSize    int    `json:"shadow_mode_max_size"`    // Max log file size in MB (rotation)
 	ShadowModeMaxAge     int    `json:"shadow_mode_max_age"`     // Max log file age in days
 	ShadowModeMaxBackups int    `json:"shadow_mode_max_backups"` // Max rotated files to keep
+
+	// Health configures active probing and passive rolling-window health tracking.
+	Health HealthConfig `json:"health"`
+
+	// CircuitBreakers configures per-backend circuit breaker thresholds.
+	CircuitBreakers CircuitBreakerConfig `json:"circuit_breakers"`
+}
+
+// HealthConfig controls active and passive backend health checks.
+type HealthConfig struct {
+	ActiveEnabled          bool          `json:"active_enabled"`
+	Interval               time.Duration `json:"interval"`
+	Timeout                time.Duration `json:"timeout"`
+	Path                   string        `json:"path"`
+	FailureThreshold       int           `json:"failure_threshold"`
+	RecoveryThreshold      int           `json:"recovery_threshold"`
+	PassiveEnabled         bool          `json:"passive_enabled"`
+	PassiveWindow          time.Duration `json:"passive_window"`
+	PassiveErrorThreshold  float64       `json:"passive_error_threshold"`
+	PassiveMinSamples      int           `json:"passive_min_samples"`
+	PassiveLatencyDegraded time.Duration `json:"passive_latency_degraded"`
+	ProbeConcurrency       int           `json:"probe_concurrency"`
+}
+
+// CircuitBreakerConfig controls per-backend circuit breaking.
+type CircuitBreakerConfig struct {
+	Enabled             bool          `json:"enabled"`
+	ConsecutiveFailures int           `json:"consecutive_failures"`
+	OpenDuration        time.Duration `json:"open_duration"`
+	HalfOpenMaxProbes   int           `json:"half_open_max_probes"`
 }
 
 // DefaultConfig returns a production-grade default configuration.
@@ -130,5 +160,25 @@ func DefaultConfig() *Config {
 		ShadowModeMaxSize:       100, // 100 MB
 		ShadowModeMaxAge:        30,  // 30 days
 		ShadowModeMaxBackups:    10,
+		Health: HealthConfig{
+			ActiveEnabled:          true,
+			Interval:               5 * time.Second,
+			Timeout:                2 * time.Second,
+			Path:                   "/healthz",
+			FailureThreshold:       3,
+			RecoveryThreshold:      2,
+			PassiveEnabled:         true,
+			PassiveWindow:          30 * time.Second,
+			PassiveErrorThreshold:  0.5,
+			PassiveMinSamples:      10,
+			PassiveLatencyDegraded: 1 * time.Second,
+			ProbeConcurrency:       16,
+		},
+		CircuitBreakers: CircuitBreakerConfig{
+			Enabled:             true,
+			ConsecutiveFailures: 5,
+			OpenDuration:        15 * time.Second,
+			HalfOpenMaxProbes:   3,
+		},
 	}
 }

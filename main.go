@@ -140,6 +140,10 @@ func main() {
 		log.Fatalf("[main] failed to initialize router: %v", err)
 	}
 
+	healthCtx, healthCancel := context.WithCancel(context.Background())
+	defer healthCancel()
+	router.HealthMonitor().Start(healthCtx)
+
 	// ── HTTP server with timeouts ─────────────────
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -176,6 +180,10 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.GracefulShutdownTimeout)
 	defer cancel()
+
+	// Stop health probing.
+	healthCancel()
+	router.HealthMonitor().Stop()
 
 	// Drain HTTP connections.
 	if err := srv.Shutdown(shutdownCtx); err != nil {
