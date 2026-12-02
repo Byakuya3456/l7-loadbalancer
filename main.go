@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/l7-loadbalancer/api"
 	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
 	"github.com/l7-loadbalancer/discovery"
@@ -43,6 +44,8 @@ func main() {
 	maxBodySize := flag.Int64("max-body-size", defaults.MaxRequestBodySize, "Maximum request body size in bytes")
 	adminUser := flag.String("admin-user", "", "Admin username for /healthz and /metrics (enables basic auth)")
 	adminPass := flag.String("admin-pass", "", "Admin password for /healthz and /metrics")
+	adminListen := flag.String("admin-listen", defaults.Admin.ListenAddr, "Management API listen address")
+	adminToken := flag.String("admin-token", "", "Bearer token for management API (/admin/*)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file path (enables HTTPS)")
 	tlsKey := flag.String("tls-key", "", "TLS private key file path (enables HTTPS)")
 	flag.Parse()
@@ -85,6 +88,10 @@ func main() {
 			cfg.AdminUser = *adminUser
 		case "admin-pass":
 			cfg.AdminPass = *adminPass
+		case "admin-listen":
+			cfg.Admin.ListenAddr = *adminListen
+		case "admin-token":
+			cfg.Admin.BearerToken = *adminToken
 		case "tls-cert":
 			cfg.TLSCertFile = *tlsCert
 		case "tls-key":
@@ -155,6 +162,25 @@ func main() {
 		log.Printf("[main] WARN: discovery manager start error: %v", err)
 	}
 
+	// ── Dedicated management API listener ─────────
+	var adminSrv *api.Server
+	if cfg.Admin.Enabled && cfg.Admin.ListenAddr != "" {
+		adminSrv = api.NewServer(api.Options{
+			Config:    cfg,
+			Registry:  reg,
+			Drainer:   router.Drainer(),
+			Discovery: discMgr,
+			Metrics:   router.PrometheusMetrics(),
+			Audit:     router.AuditLogger(),
+		})
+		go func() {
+			log.Printf("[main] Management API listening on %s", cfg.Admin.ListenAddr)
+			if err := adminSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("[main] WARN: management API error: %v", err)
+			}
+		}()
+	}
+
 	// ── HTTP server with timeouts ─────────────────
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -200,6 +226,11 @@ func main() {
 	// Drain HTTP connections.
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("[main] HTTP shutdown error: %v", err)
+	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("[main] management API shutdown error: %v", err)
+		}
 	}
 
 	// Drain inference workers.

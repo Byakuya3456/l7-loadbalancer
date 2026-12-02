@@ -114,6 +114,48 @@ type Config struct {
 
 	// Discovery configures optional service discovery providers.
 	Discovery DiscoveryConfig `json:"discovery"`
+
+	// Security configures deterministic CIDR filters, rate limiting, and route policies.
+	Security SecurityConfig `json:"security"`
+
+	// Admin configures the dedicated management API listener.
+	Admin AdminConfig `json:"admin"`
+}
+
+// SecurityConfig holds deterministic L7 security controls.
+type SecurityConfig struct {
+	AllowCIDRs     []string      `json:"allow_cidrs"`
+	DenyCIDRs      []string      `json:"deny_cidrs"`
+	TrustedProxies []string      `json:"trusted_proxies"`
+	RateLimit      RateLimitCfg  `json:"rate_limit"`
+	RoutePolicies  []RoutePolicy `json:"route_policies"`
+}
+
+// RateLimitCfg configures per-client token-bucket rate limiting.
+type RateLimitCfg struct {
+	Enabled    bool    `json:"enabled"`
+	RatePerSec float64 `json:"rate_per_sec"`
+	Burst      int     `json:"burst"`
+	MaxClients int     `json:"max_clients"`
+}
+
+// RoutePolicy enforces deterministic per-path access controls.
+type RoutePolicy struct {
+	PathPrefix     string   `json:"path_prefix" yaml:"path_prefix"`
+	AllowedMethods []string `json:"allowed_methods" yaml:"allowed_methods"`
+	AllowCIDRs     []string `json:"allow_cidrs" yaml:"allow_cidrs"`
+	DenyCIDRs      []string `json:"deny_cidrs" yaml:"deny_cidrs"`
+	MaxBodySize    int64    `json:"max_body_size" yaml:"max_body_size"`
+	Deny           bool     `json:"deny" yaml:"deny"`
+}
+
+// AdminConfig configures the separate management listener.
+type AdminConfig struct {
+	Enabled                 bool   `json:"enabled"`
+	ListenAddr              string `json:"listen_addr"`
+	BearerToken             string `json:"bearer_token"`
+	MaxBodyBytes            int64  `json:"max_body_bytes"`
+	AllowInsecureLocalAdmin bool   `json:"allow_insecure_local_admin"`
 }
 
 // DiscoveryConfig configures Static YAML, Docker, Kubernetes, and DNS discovery.
@@ -281,6 +323,19 @@ func DefaultConfig() *Config {
 		Capacity: CapacityConfig{
 			MetricStaleAfter: 30 * time.Second,
 			DrainTimeout:     15 * time.Second,
+		},
+		Security: SecurityConfig{
+			RateLimit: RateLimitCfg{
+				Enabled:    false,
+				RatePerSec: 100,
+				Burst:      200,
+				MaxClients: 10000,
+			},
+		},
+		Admin: AdminConfig{
+			Enabled:      true,
+			ListenAddr:   "127.0.0.1:9090",
+			MaxBodyBytes: 1 << 20, // 1 MB
 		},
 	}
 }

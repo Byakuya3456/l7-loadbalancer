@@ -19,7 +19,9 @@ import (
 	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
 	"github.com/l7-loadbalancer/inference"
+	"github.com/l7-loadbalancer/observability"
 	"github.com/l7-loadbalancer/routing"
+	"github.com/l7-loadbalancer/security"
 )
 
 // ────────────────────────────────────────────────
@@ -164,6 +166,9 @@ func (m *RouterMetrics) Snapshot() map[string]uint64 {
 
 // Router is the core HTTP handler that selects backends via AI inference
 // with automatic fallback to Round-Robin, backed by a unified Backend Registry.
+// DecisionObserver receives sanitized routing decision telemetry (used by M6 intelligence).
+type DecisionObserver func(req *http.Request, dec routing.RouteDecision, snap *backend.BackendSnapshot)
+
 type Router struct {
 	engine    *inference.LayaEngine
 	cfg       *config.Config
@@ -172,6 +177,10 @@ type Router struct {
 	health    *backend.HealthMonitor
 	drainer   *backend.Drainer
 	pipeline  *routing.Pipeline
+	security  *security.Engine
+	prom      *observability.Metrics
+	audit     *observability.EventLogger
+	observer  DecisionObserver
 	proxyPool sync.Map // map[string]*BackendProxy keyed by backend ID
 	Metrics   RouterMetrics
 }
@@ -212,10 +221,16 @@ func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg
 	if reg == nil {
 		return nil, fmt.Errorf("registry must not be nil")
 	}
+	secEngine, err := security.NewEngine(cfg.Security)
+	if err != nil {
+		return nil, fmt.Errorf("compile security policies: %w", err)
+	}
 	breakers := backend.NewCircuitBreakerManager(cfg.CircuitBreakers, reg)
 	health := backend.NewHealthMonitor(cfg.Health, reg, breakers)
 	drainer := backend.NewDrainer(reg, cfg.Capacity.DrainTimeout)
 	pipeline := routing.NewPipeline(cfg, engine, breakers)
+	prom := observability.NewMetrics()
+	audit := observability.NewEventLogger(nil)
 
 	r := &Router{
 		engine:   engine,
@@ -225,6 +240,9 @@ func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg
 		health:   health,
 		drainer:  drainer,
 		pipeline: pipeline,
+		security: secEngine,
+		prom:     prom,
+		audit:    audit,
 	}
 
 	snap := reg.Snapshot()
@@ -265,6 +283,21 @@ func (r *Router) Pipeline() *routing.Pipeline {
 	return r.pipeline
 }
 
+// PrometheusMetrics returns the Prometheus metrics collector.
+func (r *Router) PrometheusMetrics() *observability.Metrics {
+	return r.prom
+}
+
+// AuditLogger returns the structured JSON event logger.
+func (r *Router) AuditLogger() *observability.EventLogger {
+	return r.audit
+}
+
+// SetDecisionObserver installs an optional routing decision observer.
+func (r *Router) SetDecisionObserver(obs DecisionObserver) {
+	r.observer = obs
+}
+
 func (r *Router) getOrCreateProxy(b *backend.Backend) (*BackendProxy, error) {
 	if v, ok := r.proxyPool.Load(b.ID); ok {
 		bp := v.(*BackendProxy)
@@ -283,11 +316,12 @@ func (r *Router) getOrCreateProxy(b *backend.Backend) (*BackendProxy, error) {
 	}
 
 	transport := &http.Transport{
-		MaxIdleConnsPerHost: r.cfg.MaxIdleConnsPerHost,
-		MaxIdleConns:        r.cfg.MaxIdleConnsPerHost * 2,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  false,
-		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost:   r.cfg.MaxIdleConnsPerHost,
+		MaxIdleConns:          r.cfg.MaxIdleConnsPerHost * 2,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    false,
+		ForceAttemptHTTP2:     true,
 	}
 
 	rp := httputil.NewSingleHostReverseProxy(parsed)
@@ -307,14 +341,11 @@ func (r *Router) getOrCreateProxy(b *backend.Backend) (*BackendProxy, error) {
 
 // ServeHTTP is the main request entry point.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	reqStart := time.Now()
 	r.Metrics.TotalRequests.Add(1)
+	security.ApplySecurityResponseHeaders(w)
 
-	// Enforce request body size limit to prevent DoS via large payloads.
-	if r.cfg.MaxRequestBodySize > 0 {
-		req.Body = http.MaxBytesReader(w, req.Body, r.cfg.MaxRequestBodySize)
-	}
-
-	// Admin endpoint authentication (if enabled).
+	// Admin endpoint authentication (if enabled on legacy proxy endpoints).
 	if r.cfg.AdminAuthEnabled && (req.URL.Path == "/healthz" || req.URL.Path == "/metrics") {
 		if !r.checkAdminAuth(req) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="Admin"`)
@@ -329,18 +360,59 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Metrics endpoint.
+	// Legacy JSON metrics endpoint on proxy listener.
 	if req.URL.Path == "/metrics" {
 		r.handleMetrics(w)
 		return
 	}
 
+	// Deterministic security controls run BEFORE AI inference and cannot be overridden.
+	secDec := r.security.Evaluate(req)
+	if !secDec.Allowed {
+		r.Metrics.SecurityBlocks.Add(1)
+		if r.prom != nil {
+			r.prom.SecurityBlocksTotal.WithLabelValues(secDec.Reason).Inc()
+			r.prom.ObserveRequest("security_deny", "", secDec.StatusCode, time.Since(reqStart))
+		}
+		if r.audit != nil {
+			r.audit.Log(observability.AuditEvent{
+				Category: "security",
+				Action:   "request.deny",
+				Target:   req.URL.Path,
+				Outcome:  "blocked",
+				Detail:   secDec.Reason,
+			})
+		}
+		http.Error(w, http.StatusText(secDec.StatusCode), secDec.StatusCode)
+		return
+	}
+
+	security.SanitizeHeaders(req, secDec)
+
+	// Enforce request body size limit (per-route override or global default).
+	maxBody := r.cfg.MaxRequestBodySize
+	if secDec.MaxBodyBytes > 0 {
+		maxBody = secDec.MaxBodyBytes
+	}
+	if maxBody > 0 {
+		req.Body = http.MaxBytesReader(w, req.Body, maxBody)
+	}
+
 	snap := r.registry.Snapshot()
-	dec := r.pipeline.Route(routing.RouteContext{Request: req}, snap)
+	dec := r.pipeline.Route(routing.RouteContext{
+		Request:  req,
+		ClientIP: secDec.ClientIP,
+	}, snap)
 	r.recordDecisionMetrics(req, dec)
+	if r.observer != nil {
+		r.observer(req, dec, snap)
+	}
 
 	selected := dec.Backend
 	if selected == nil {
+		if r.prom != nil {
+			r.prom.ObserveRequest(dec.Strategy, "", http.StatusServiceUnavailable, time.Since(reqStart))
+		}
 		http.Error(w, "Service Unavailable: no eligible backends", http.StatusServiceUnavailable)
 		return
 	}
@@ -348,6 +420,10 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// AI Web Application Firewall (WAF) interception
 	if selected.Name == "quarantine" {
 		r.Metrics.SecurityBlocks.Add(1)
+		if r.prom != nil {
+			r.prom.SecurityBlocksTotal.WithLabelValues("ai_waf_quarantine").Inc()
+			r.prom.ObserveRequest(dec.Strategy, "quarantine", http.StatusForbidden, time.Since(reqStart))
+		}
 		http.Error(w, "403 Forbidden: Blocked by AI Security Policy", http.StatusForbidden)
 		return
 	}
@@ -355,11 +431,18 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if r.breakers != nil && !r.breakers.AllowRequest(selected.ID) {
 		selected = r.firstAllowedFallback(snap, selected.ID)
 		if selected == nil {
+			if r.prom != nil {
+				r.prom.ObserveRequest(dec.Strategy, "", http.StatusServiceUnavailable, time.Since(reqStart))
+			}
 			http.Error(w, "Service Unavailable: circuit open", http.StatusServiceUnavailable)
 			return
 		}
 		if selected.Name == "quarantine" {
 			r.Metrics.SecurityBlocks.Add(1)
+			if r.prom != nil {
+				r.prom.SecurityBlocksTotal.WithLabelValues("ai_waf_quarantine").Inc()
+				r.prom.ObserveRequest(dec.Strategy, "quarantine", http.StatusForbidden, time.Since(reqStart))
+			}
 			http.Error(w, "403 Forbidden: Blocked by AI Security Policy", http.StatusForbidden)
 			return
 		}
@@ -369,6 +452,9 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		if r.health != nil {
 			r.health.RecordOutcome(selected.ID, 0, 0, err)
+		}
+		if r.prom != nil {
+			r.prom.ObserveRequest(dec.Strategy, selected.Name, http.StatusServiceUnavailable, time.Since(reqStart))
 		}
 		r.proxyErrorHandler(w, req, err)
 		return
@@ -396,16 +482,36 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if r.health != nil {
 		r.health.RecordOutcome(selected.ID, rec.statusCode, elapsed, rec.proxyErr)
 	}
+	if r.prom != nil {
+		r.prom.ObserveRequest(dec.Strategy, selected.Name, rec.statusCode, time.Since(reqStart))
+	}
 }
 
 func (r *Router) recordDecisionMetrics(req *http.Request, dec routing.RouteDecision) {
+	if r.prom != nil && dec.DecisionLatency > 0 && (dec.Strategy == routing.AlgoAI || dec.Fallback) {
+		r.prom.AIInferenceDuration.Observe(dec.DecisionLatency.Seconds())
+	}
+	if r.prom != nil && dec.Confidence > 0 {
+		r.prom.AIRoutingConfidence.Observe(dec.Confidence)
+	}
 	if dec.InferenceTimeo {
 		r.Metrics.InferenceTimeouts.Add(1)
+		if r.prom != nil {
+			r.prom.AIInferenceTimeouts.Inc()
+			r.prom.RoutingFallbacksTotal.WithLabelValues("timeout").Inc()
+		}
 	} else if dec.InferenceError {
 		r.Metrics.InferenceErrors.Add(1)
+		if r.prom != nil {
+			r.prom.AIInferenceErrors.Inc()
+			r.prom.RoutingFallbacksTotal.WithLabelValues("error").Inc()
+		}
 	}
 	if dec.LowConfidence {
 		r.Metrics.LowConfidence.Add(1)
+		if r.prom != nil {
+			r.prom.RoutingFallbacksTotal.WithLabelValues("low_confidence").Inc()
+		}
 		if r.cfg.ShadowModeEnabled {
 			featuresPtr := inference.EncodeRequest(req)
 			shadowFeatures := sanitizeFeatures(*featuresPtr)

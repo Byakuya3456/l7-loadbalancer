@@ -39,12 +39,30 @@ type YAMLConfig struct {
 	Backends []Backend `yaml:"backends"`
 
 	Security *struct {
-		AllowPrivateBackends  *bool    `yaml:"allow_private_backends"`
-		AllowedBackendSchemes []string `yaml:"allowed_backend_schemes"`
-		AdminAuthEnabled      *bool    `yaml:"admin_auth_enabled"`
-		AdminUser             *string  `yaml:"admin_user"`
-		AdminPass             *string  `yaml:"admin_pass"`
+		AllowPrivateBackends  *bool         `yaml:"allow_private_backends"`
+		AllowedBackendSchemes []string      `yaml:"allowed_backend_schemes"`
+		AdminAuthEnabled      *bool         `yaml:"admin_auth_enabled"`
+		AdminUser             *string       `yaml:"admin_user"`
+		AdminPass             *string       `yaml:"admin_pass"`
+		AllowCIDRs            []string      `yaml:"allow_cidrs"`
+		DenyCIDRs             []string      `yaml:"deny_cidrs"`
+		TrustedProxies        []string      `yaml:"trusted_proxies"`
+		RoutePolicies         []RoutePolicy `yaml:"route_policies"`
+		RateLimit             *struct {
+			Enabled    *bool    `yaml:"enabled"`
+			RatePerSec *float64 `yaml:"rate_per_sec"`
+			Burst      *int     `yaml:"burst"`
+			MaxClients *int     `yaml:"max_clients"`
+		} `yaml:"rate_limit"`
 	} `yaml:"security"`
+
+	Admin *struct {
+		Enabled                 *bool   `yaml:"enabled"`
+		ListenAddr              *string `yaml:"listen_addr"`
+		BearerToken             *string `yaml:"bearer_token"`
+		MaxBodyBytes            *int64  `yaml:"max_body_bytes"`
+		AllowInsecureLocalAdmin *bool   `yaml:"allow_insecure_local_admin"`
+	} `yaml:"admin"`
 
 	Observability *struct {
 		ShadowModeEnabled    *bool   `yaml:"shadow_mode_enabled"`
@@ -234,6 +252,50 @@ func applyYAML(cfg *Config, yc *YAMLConfig) {
 		}
 		if yc.Security.AdminPass != nil {
 			cfg.AdminPass = *yc.Security.AdminPass
+		}
+		if len(yc.Security.AllowCIDRs) > 0 {
+			cfg.Security.AllowCIDRs = append([]string(nil), yc.Security.AllowCIDRs...)
+		}
+		if len(yc.Security.DenyCIDRs) > 0 {
+			cfg.Security.DenyCIDRs = append([]string(nil), yc.Security.DenyCIDRs...)
+		}
+		if len(yc.Security.TrustedProxies) > 0 {
+			cfg.Security.TrustedProxies = append([]string(nil), yc.Security.TrustedProxies...)
+		}
+		if len(yc.Security.RoutePolicies) > 0 {
+			cfg.Security.RoutePolicies = append([]RoutePolicy(nil), yc.Security.RoutePolicies...)
+		}
+		if yc.Security.RateLimit != nil {
+			if yc.Security.RateLimit.Enabled != nil {
+				cfg.Security.RateLimit.Enabled = *yc.Security.RateLimit.Enabled
+			}
+			if yc.Security.RateLimit.RatePerSec != nil {
+				cfg.Security.RateLimit.RatePerSec = *yc.Security.RateLimit.RatePerSec
+			}
+			if yc.Security.RateLimit.Burst != nil {
+				cfg.Security.RateLimit.Burst = *yc.Security.RateLimit.Burst
+			}
+			if yc.Security.RateLimit.MaxClients != nil {
+				cfg.Security.RateLimit.MaxClients = *yc.Security.RateLimit.MaxClients
+			}
+		}
+	}
+
+	if yc.Admin != nil {
+		if yc.Admin.Enabled != nil {
+			cfg.Admin.Enabled = *yc.Admin.Enabled
+		}
+		if yc.Admin.ListenAddr != nil {
+			cfg.Admin.ListenAddr = *yc.Admin.ListenAddr
+		}
+		if yc.Admin.BearerToken != nil {
+			cfg.Admin.BearerToken = *yc.Admin.BearerToken
+		}
+		if yc.Admin.MaxBodyBytes != nil {
+			cfg.Admin.MaxBodyBytes = *yc.Admin.MaxBodyBytes
+		}
+		if yc.Admin.AllowInsecureLocalAdmin != nil {
+			cfg.Admin.AllowInsecureLocalAdmin = *yc.Admin.AllowInsecureLocalAdmin
 		}
 	}
 
