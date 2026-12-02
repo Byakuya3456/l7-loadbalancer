@@ -4,6 +4,12 @@ A standalone, discovery-driven Layer 7 reverse proxy and intelligent traffic man
 
 ---
 
+## Architecture
+
+![Hybrid L7 Platform Architecture](assets/Load%20balancer.png)
+
+---
+
 ## Core Capabilities
 
 - **Standalone Reverse Proxy:** Runs as a single Go binary with zero external control-plane dependencies; Kubernetes, Docker, and DNS discovery are optional.
@@ -37,7 +43,7 @@ A standalone, discovery-driven Layer 7 reverse proxy and intelligent traffic man
 
 ## Exporting the Real Laya ONNX Model
 
-Replace or regenerate the ONNX artifacts from `laya-typed-decisions/`:
+Large model weights (`laya-typed-decisions/` and `models/*.onnx*`) are excluded from git via `.gitignore`. Place the `laya-typed-decisions` HuggingFace checkpoint in the repository root and export the ONNX artifacts locally:
 
 ```bash
 python model_pipeline/export_laya_real.py \
@@ -79,7 +85,18 @@ go test -bench=".*" -benchmem -benchtime=500ms ./benchmark
 k6 run benchmark/k6_test.js
 ```
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured k6, ONNX CPU, and Go microbenchmark results, and [docs/MIGRATION.md](docs/MIGRATION.md) for v1 -> v2 migration details.
+### Latest k6 Benchmark Snapshot (`30 VUs`, Mock Inference Mode, `CGO_ENABLED=0`)
+
+| Run | Throughput | Requests | p50 Latency | p95 Latency | p99 Latency | Check Pass |
+|---|---|---|---|---|---|---|
+| Pure Round-Robin (`-ai=false`, 10s) | `4,582.90 req/s` | `45,863` | `4.26 ms` | `14.10 ms` | `25.52 ms` | `100.00%` |
+| Complete Platform + AI (`-ai=true`, 10s) | `8,723.44 req/s` | `87,290` | `2.36 ms` | `7.94 ms` | `12.51 ms` | `100.00%` |
+| Complete Platform + AI (`-ai=true`, 20s) | `7,332.86 req/s` | `146,703` | `2.93 ms` | `9.72 ms` | `14.98 ms` | `100.00%` |
+
+![k6 v2 Overview](assets/k6_v2_overview.png)
+![k6 v2 Timings](assets/k6_v2_timings.png)
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for all 4 k6 dashboard captures (`assets/k6_v2_*.png`), CPU ONNX latency (`202.5 ms` INT8 / `552.5 ms` FP32), and Go microbenchmark regressions across M0–M7, and [docs/MIGRATION.md](docs/MIGRATION.md) for v1 → v2 migration details.
 
 ---
 

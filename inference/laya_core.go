@@ -312,6 +312,7 @@ type LayaEngine struct {
 	cfg         *config.Config
 	numBackends int
 	reqCh       chan InferenceRequest
+	stopCh      chan struct{}
 	wg          sync.WaitGroup
 	closeOnce   sync.Once
 
@@ -341,6 +342,7 @@ func NewLayaEngine(cfg *config.Config, numBackends int) (*LayaEngine, error) {
 		cfg:         cfg,
 		numBackends: numBackends,
 		reqCh:       make(chan InferenceRequest, workers*4),
+		stopCh:      make(chan struct{}),
 		cache:       newBoundedInferenceCache(cfg.InferenceCacheSize, cfg.InferenceCacheTTL),
 	}
 
@@ -382,17 +384,22 @@ func (e *LayaEngine) startWorkers(workers int) {
 
 func (e *LayaEngine) worker(_ int) {
 	defer e.wg.Done()
-	for req := range e.reqCh {
-		var res InferenceResult
-		switch {
-		case e.useMock:
-			res = e.mockInfer(req.Features, req.NumOutputs)
-		case e.schema == schemaTransformer && req.Sequence != nil:
-			res = e.ortInferTransformer(req.Sequence)
-		default:
-			res = e.ortInfer(req.Features)
+	for {
+		select {
+		case req := <-e.reqCh:
+			var res InferenceResult
+			switch {
+			case e.useMock:
+				res = e.mockInfer(req.Features, req.NumOutputs)
+			case e.schema == schemaTransformer && req.Sequence != nil:
+				res = e.ortInferTransformer(req.Sequence)
+			default:
+				res = e.ortInfer(req.Features)
+			}
+			req.Result <- res
+		case <-e.stopCh:
+			return
 		}
-		req.Result <- res
 	}
 }
 
@@ -474,12 +481,6 @@ func (e *LayaEngine) InferCandidates(ctx context.Context, r *http.Request, candi
 }
 
 func (e *LayaEngine) submitAndWait(ctx context.Context, req InferenceRequest, resultCh <-chan InferenceResult) ([]float32, error) {
-	select {
-	case e.reqCh <- req:
-	default:
-		return nil, fmt.Errorf("inference worker pool saturated")
-	}
-
 	timeout := e.cfg.InferenceTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Millisecond
@@ -488,11 +489,23 @@ func (e *LayaEngine) submitAndWait(ctx context.Context, req InferenceRequest, re
 	defer timer.Stop()
 
 	select {
+	case e.reqCh <- req:
+	case <-e.stopCh:
+		return nil, fmt.Errorf("inference engine shut down")
+	case <-timer.C:
+		return nil, fmt.Errorf("inference worker pool saturated")
+	case <-ctx.Done():
+		return nil, fmt.Errorf("request context canceled: %w", ctx.Err())
+	}
+
+	select {
 	case res := <-resultCh:
 		if e.cfg.DebugInference && res.Err == nil {
 			log.Printf("[laya-debug] logits=%v", res.Logits)
 		}
 		return res.Logits, res.Err
+	case <-e.stopCh:
+		return nil, fmt.Errorf("inference engine shut down")
 	case <-timer.C:
 		return nil, fmt.Errorf("inference result timeout")
 	case <-ctx.Done():
@@ -504,7 +517,7 @@ func (e *LayaEngine) submitAndWait(ctx context.Context, req InferenceRequest, re
 // and cleans up ONNX Runtime resources.
 func (e *LayaEngine) Shutdown() {
 	e.closeOnce.Do(func() {
-		close(e.reqCh)
+		close(e.stopCh)
 
 		done := make(chan struct{})
 		go func() {

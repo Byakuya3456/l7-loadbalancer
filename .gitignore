@@ -23,15 +23,17 @@ l7-lb.exe
 coverage.out
 *.prof
 
-# Large model files
+# Large model files & local HuggingFace checkpoint
 models/*.onnx
 models/*.onnx.data
+laya-typed-decisions/
 
 # Logs
 *.log
 
-# Editor and OS specifics
+# Editor, tooling, and OS specifics
 .DS_Store
 .idea/
 .vscode/
+.playwright-mcp/
 *.swp
