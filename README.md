@@ -6,7 +6,7 @@ A standalone, discovery-driven Layer 7 reverse proxy and intelligent traffic man
 
 ## Architecture
 
-![Hybrid L7 Platform Architecture](assets/Load%20balancer.png)
+![Hybrid L7 Platform Architecture](assets/architecture_v2.png)
 
 ---
 
