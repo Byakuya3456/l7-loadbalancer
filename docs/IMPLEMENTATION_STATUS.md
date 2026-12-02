@@ -1,8 +1,8 @@
 # Implementation Status
 
-**Current Branch:** `feature/security-api`  
-**Current Milestone Completed:** M5 — Security, Admin API & Prometheus Observability  
-**Next Milestone:** M6 — AI Operational Intelligence  
+**Current Branch:** `feature/ai-intelligence`  
+**Current Milestone Completed:** M6 — AI Operational Intelligence  
+**Next Milestone:** M7 — Production Deployment, Docs & Benchmarking (k6 + Go benchmarks)  
 **Last Updated:** 2026-12-02
 
 | Milestone | Name | Status | Tests | Benchmarks | Notes |
@@ -13,5 +13,5 @@
 | M3 | Backend Lifecycle & Advanced Routing | ✅ Done | `backend`, `config`, `inference`, `proxy`, `routing` PASS | `RR: 101.0µs`, `AI-Mock: 105.6µs` | Graceful draining with WS/hijack tracking, capacity scoring, smooth WRR, least-conns, bounded affinity, topology awareness |
 | M4 | Static, Docker, DNS & Kubernetes Discovery | ✅ Done | `discovery` (+ all packages) PASS | `RR: 174.5µs`, `AI-Mock: 110.6µs` | Unified `DiscoveryManager`, Static YAML watch/reload, Docker opt-in labels, DNS A/AAAA/SRV w/ stale retention, K8s `EndpointSlice` list/watch |
 | M5 | Security, Admin API & Prometheus | ✅ Done | `api`, `security` (+ all packages) PASS | `RR: 73.7µs`, `AI-Mock: 109.0µs` | IPv4/IPv6 CIDR filter, trusted-proxy XFF, bounded rate limiter, route policies, dedicated `127.0.0.1:9090` management API, Prometheus `/metrics` |
-| M6 | AI Operational Intelligence | ⏳ Pending | — | — | |
-| M7 | Production Deployment, Docs & Benchmarks | ⏳ Pending | — | — | Will include Grafana k6 simulated load test suite |
+| M6 | AI Operational Intelligence | ✅ Done | `intelligence` (+ all packages) PASS | `RR: 73.3µs`, `AI-Mock: 106.8µs` | Sanitized routing explanation ring buffer, EWMA/z-score anomaly detector, saturation forecaster, `recommend_only` + bounded auto-optimizer w/ rollback |
+| M7 | Production Deployment, Docs & Benchmarks | ⏳ Pending | — | — | |

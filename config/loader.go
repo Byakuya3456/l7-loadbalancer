@@ -64,6 +64,20 @@ type YAMLConfig struct {
 		AllowInsecureLocalAdmin *bool   `yaml:"allow_insecure_local_admin"`
 	} `yaml:"admin"`
 
+	Intelligence *struct {
+		Enabled             *bool          `yaml:"enabled"`
+		Mode                *string        `yaml:"mode"`
+		ExplanationHistory  *int           `yaml:"explanation_history"`
+		AnalysisInterval    *time.Duration `yaml:"analysis_interval"`
+		AnomalyZThreshold   *float64       `yaml:"anomaly_z_threshold"`
+		SaturationThreshold *float64       `yaml:"saturation_threshold"`
+		MinWeight           *int           `yaml:"min_weight"`
+		MaxWeight           *int           `yaml:"max_weight"`
+		MinConfidence       *float64       `yaml:"min_confidence"`
+		MaxConfidence       *float64       `yaml:"max_confidence"`
+		Cooldown            *time.Duration `yaml:"cooldown"`
+	} `yaml:"intelligence"`
+
 	Observability *struct {
 		ShadowModeEnabled    *bool   `yaml:"shadow_mode_enabled"`
 		ShadowModeLogPath    *string `yaml:"shadow_mode_log_path"`
@@ -484,6 +498,42 @@ func applyYAML(cfg *Config, yc *YAMLConfig) {
 			if len(yc.Discovery.DNS.Targets) > 0 {
 				cfg.Discovery.DNS.Targets = append([]DNSTarget(nil), yc.Discovery.DNS.Targets...)
 			}
+		}
+	}
+
+	if yc.Intelligence != nil {
+		if yc.Intelligence.Enabled != nil {
+			cfg.Intelligence.Enabled = *yc.Intelligence.Enabled
+		}
+		if yc.Intelligence.Mode != nil {
+			cfg.Intelligence.Mode = *yc.Intelligence.Mode
+		}
+		if yc.Intelligence.ExplanationHistory != nil {
+			cfg.Intelligence.ExplanationHistory = *yc.Intelligence.ExplanationHistory
+		}
+		if yc.Intelligence.AnalysisInterval != nil {
+			cfg.Intelligence.AnalysisInterval = *yc.Intelligence.AnalysisInterval
+		}
+		if yc.Intelligence.AnomalyZThreshold != nil {
+			cfg.Intelligence.AnomalyZThreshold = *yc.Intelligence.AnomalyZThreshold
+		}
+		if yc.Intelligence.SaturationThreshold != nil {
+			cfg.Intelligence.SaturationThreshold = *yc.Intelligence.SaturationThreshold
+		}
+		if yc.Intelligence.MinWeight != nil {
+			cfg.Intelligence.MinWeight = *yc.Intelligence.MinWeight
+		}
+		if yc.Intelligence.MaxWeight != nil {
+			cfg.Intelligence.MaxWeight = *yc.Intelligence.MaxWeight
+		}
+		if yc.Intelligence.MinConfidence != nil {
+			cfg.Intelligence.MinConfidence = *yc.Intelligence.MinConfidence
+		}
+		if yc.Intelligence.MaxConfidence != nil {
+			cfg.Intelligence.MaxConfidence = *yc.Intelligence.MaxConfidence
+		}
+		if yc.Intelligence.Cooldown != nil {
+			cfg.Intelligence.Cooldown = *yc.Intelligence.Cooldown
 		}
 	}
 }

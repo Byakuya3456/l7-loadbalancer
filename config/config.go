@@ -120,6 +120,24 @@ type Config struct {
 
 	// Admin configures the dedicated management API listener.
 	Admin AdminConfig `json:"admin"`
+
+	// Intelligence configures routing explanations, anomaly detection, and optimization.
+	Intelligence IntelligenceConfig `json:"intelligence"`
+}
+
+// IntelligenceConfig configures AI operational intelligence (recommend-only by default).
+type IntelligenceConfig struct {
+	Enabled             bool          `json:"enabled"`
+	Mode                string        `json:"mode"` // "recommend_only" (default) or "bounded_auto"
+	ExplanationHistory  int           `json:"explanation_history"`
+	AnalysisInterval    time.Duration `json:"analysis_interval"`
+	AnomalyZThreshold   float64       `json:"anomaly_z_threshold"`
+	SaturationThreshold float64       `json:"saturation_threshold"`
+	MinWeight           int           `json:"min_weight"`
+	MaxWeight           int           `json:"max_weight"`
+	MinConfidence       float64       `json:"min_confidence"`
+	MaxConfidence       float64       `json:"max_confidence"`
+	Cooldown            time.Duration `json:"cooldown"`
 }
 
 // SecurityConfig holds deterministic L7 security controls.
@@ -336,6 +354,19 @@ func DefaultConfig() *Config {
 			Enabled:      true,
 			ListenAddr:   "127.0.0.1:9090",
 			MaxBodyBytes: 1 << 20, // 1 MB
+		},
+		Intelligence: IntelligenceConfig{
+			Enabled:             true,
+			Mode:                "recommend_only",
+			ExplanationHistory:  256,
+			AnalysisInterval:    10 * time.Second,
+			AnomalyZThreshold:   3.0,
+			SaturationThreshold: 0.85,
+			MinWeight:           1,
+			MaxWeight:           20,
+			MinConfidence:       0.60,
+			MaxConfidence:       0.95,
+			Cooldown:            30 * time.Second,
 		},
 	}
 }

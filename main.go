@@ -24,6 +24,7 @@ import (
 	k8sdisc "github.com/l7-loadbalancer/discovery/kubernetes"
 	staticdisc "github.com/l7-loadbalancer/discovery/static"
 	"github.com/l7-loadbalancer/inference"
+	"github.com/l7-loadbalancer/intelligence"
 	"github.com/l7-loadbalancer/proxy"
 )
 
@@ -162,6 +163,69 @@ func main() {
 		log.Printf("[main] WARN: discovery manager start error: %v", err)
 	}
 
+	// ── Initialize operational intelligence ───────
+	var explainer *intelligence.Explainer
+	if cfg.Intelligence.Enabled {
+		anomalyDet := intelligence.NewAnomalyDetector(cfg.Intelligence.AnomalyZThreshold)
+		capPred := intelligence.NewCapacityPredictor(cfg.Intelligence.SaturationThreshold)
+		optimizer := intelligence.NewRoutingOptimizer(cfg.Intelligence, reg, router.AuditLogger())
+		explainer = intelligence.NewExplainer(cfg.Intelligence.ExplanationHistory, anomalyDet, capPred, optimizer)
+		router.SetDecisionObserver(explainer.Record)
+
+		interval := cfg.Intelligence.AnalysisInterval
+		if interval <= 0 {
+			interval = 10 * time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			var prevTotal uint64
+			var prevFallback uint64
+			for {
+				select {
+				case <-healthCtx.Done():
+					return
+				case <-ticker.C:
+					snap := reg.Snapshot()
+					forecasts := capPred.Evaluate(snap)
+					optimizer.Evaluate(snap, forecasts)
+
+					mSnap := router.Metrics.Snapshot()
+					total := mSnap["total_requests"]
+					fb := mSnap["fallback_routed"]
+					deltaTotal := total - prevTotal
+					deltaFB := fb - prevFallback
+					prevTotal = total
+					prevFallback = fb
+
+					rps := float64(deltaTotal) / interval.Seconds()
+					fbRate := 0.0
+					if deltaTotal > 0 {
+						fbRate = float64(deltaFB) / float64(deltaTotal)
+					}
+					var sumErr, sumLat float64
+					var count int
+					for _, b := range snap.All {
+						if b.Name == "quarantine" {
+							continue
+						}
+						sumErr += b.Telemetry.ErrorRate
+						sumLat += b.Telemetry.AvgLatencyMs
+						count++
+					}
+					if count > 0 {
+						anomalyDet.Observe(intelligence.TrafficObservation{
+							RequestsPerSec: rps,
+							ErrorRate:      sumErr / float64(count),
+							AvgLatencyMs:   sumLat / float64(count),
+							FallbackRate:   fbRate,
+						})
+					}
+				}
+			}
+		}()
+	}
+
 	// ── Dedicated management API listener ─────────
 	var adminSrv *api.Server
 	if cfg.Admin.Enabled && cfg.Admin.ListenAddr != "" {
@@ -172,6 +236,7 @@ func main() {
 			Discovery: discMgr,
 			Metrics:   router.PrometheusMetrics(),
 			Audit:     router.AuditLogger(),
+			Explainer: explainer,
 		})
 		go func() {
 			log.Printf("[main] Management API listening on %s", cfg.Admin.ListenAddr)
