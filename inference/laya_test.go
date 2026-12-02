@@ -2,9 +2,11 @@ package inference
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -275,4 +277,93 @@ func TestLayaEngine_Shutdown_Idempotent(t *testing.T) {
 	engine.Shutdown()
 	engine.Shutdown()
 	engine.Shutdown()
+}
+
+func TestBoundedInferenceCache_EvictionAnd15Logits(t *testing.T) {
+	cache := newBoundedInferenceCache(2, time.Minute)
+	k1 := hashFloatFeatures([]float32{1}, 15)
+	k2 := hashFloatFeatures([]float32{2}, 15)
+	k3 := hashFloatFeatures([]float32{3}, 15)
+
+	logits15 := make([]float32, 15)
+	for i := range logits15 {
+		logits15[i] = float32(i)
+	}
+
+	cache.put(k1, logits15)
+	cache.put(k2, []float32{2})
+	if got, ok := cache.get(k1); !ok || len(got) != 15 || got[14] != 14 {
+		t.Fatalf("expected 15-element cached logits for k1, got ok=%v len=%d", ok, len(got))
+	}
+
+	// Adding k3 should evict k2 (LRU since k1 was just accessed).
+	cache.put(k3, []float32{3})
+	if _, ok := cache.get(k2); ok {
+		t.Fatal("expected k2 to be evicted from bounded cache")
+	}
+	if _, ok := cache.get(k1); !ok {
+		t.Fatal("expected k1 to remain in cache")
+	}
+}
+
+func TestLayaEngine_InferCandidates_15Backends(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.EnableAIRouting = false
+	cfg.InferenceWorkers = 2
+	cfg.InferenceTimeout = 100 * time.Millisecond
+
+	engine, err := NewLayaEngine(cfg, 15)
+	if err != nil {
+		t.Fatalf("NewLayaEngine: %v", err)
+	}
+	defer engine.Shutdown()
+
+	candidates := make([]CandidateSchema, 15)
+	for i := range candidates {
+		candidates[i] = CandidateSchema{Name: fmt.Sprintf("backend-%d", i)}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/upload", strings.NewReader(strings.Repeat("a", 1<<20)))
+	logits, err := engine.InferCandidates(context.Background(), req, candidates)
+	if err != nil {
+		t.Fatalf("InferCandidates: %v", err)
+	}
+	if len(logits) != 15 {
+		t.Fatalf("expected 15 logits, got %d", len(logits))
+	}
+}
+
+func TestTokenizer_LoadAndBuildSequence(t *testing.T) {
+	tokPath := "../laya-typed-decisions/tokenizer/tokenizer.json"
+	if _, err := os.Stat(tokPath); err != nil {
+		t.Skipf("tokenizer.json not present at %s: %v", tokPath, err)
+	}
+	tok, err := LoadTokenizer(tokPath)
+	if err != nil {
+		t.Fatalf("LoadTokenizer: %v", err)
+	}
+	if tok.clsID != 50281 || tok.sepID != 50282 || tok.maskID != 50284 {
+		t.Fatalf("unexpected special IDs: cls=%d sep=%d mask=%d", tok.clsID, tok.sepID, tok.maskID)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/upload", nil)
+	candidates := []CandidateSchema{
+		{Name: "gpu_cluster", Description: "High-compute nodes"},
+		{Name: "standard_nodes", Description: "Standard instances"},
+		{Name: "quarantine", Description: "Block malicious requests"},
+	}
+	seq := BuildLayaSequence(tok, req, candidates, 512, 256)
+	if len(seq.InputIDs) == 0 || seq.InputIDs[0] != tok.clsID || seq.InputIDs[len(seq.InputIDs)-1] != tok.sepID {
+		t.Fatalf("sequence missing [CLS]/[SEP] framing: len=%d", len(seq.InputIDs))
+	}
+	if len(seq.MarkerPos) != len(candidates) || len(seq.MarkerMask) != len(candidates) {
+		t.Fatalf("marker count mismatch: pos=%d mask=%d", len(seq.MarkerPos), len(seq.MarkerMask))
+	}
+	for i, pos := range seq.MarkerPos {
+		if seq.InputIDs[pos] != tok.maskID {
+			t.Errorf("marker %d at pos %d has token %d, want [MASK] (%d)", i, pos, seq.InputIDs[pos], tok.maskID)
+		}
+		if seq.MarkerMask[i] != 1 {
+			t.Errorf("marker_mask[%d] = %d, want 1", i, seq.MarkerMask[i])
+		}
+	}
 }

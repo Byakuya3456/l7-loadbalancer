@@ -1,8 +1,12 @@
 package inference
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -13,47 +17,42 @@ import (
 )
 
 // ────────────────────────────────────────────────
-// Request Feature Encoding
+// Request Feature Encoding (Legacy 64-float & Mock)
 // ────────────────────────────────────────────────
 
 const MaxTokenLen = 64
 
-// ────────────────────────────────────────────────
-// Zero-Allocation Pools & Inference Cache
-// ────────────────────────────────────────────────
+type schemaMode int
+
+const (
+	schemaLegacy64 schemaMode = iota
+	schemaTransformer
+)
 
 var (
-	// featurePool drastically reduces GC pressure by recycling the 64-float arrays
+	// featurePool drastically reduces GC pressure by recycling the 64-float arrays.
 	featurePool = sync.Pool{
 		New: func() interface{} {
 			v := make([]float32, MaxTokenLen)
 			return &v
 		},
 	}
-
-	// inferenceCache provides ~1 microsecond LRU caching for identical HTTP requests
-	inferenceCache sync.Map
 )
 
-type cacheEntry struct {
-	Logits [3]float32
-	Expiry time.Time
-}
-
-// GetFeatureVector retrieves a recycled float32 slice from the sync.Pool
+// GetFeatureVector retrieves a recycled float32 slice from the sync.Pool.
 func GetFeatureVector() *[]float32 {
 	return featurePool.Get().(*[]float32)
 }
 
-// PutFeatureVector returns a used slice to the sync.Pool
+// PutFeatureVector returns a used slice to the sync.Pool.
 func PutFeatureVector(vec *[]float32) {
-	// Zero out the vector before returning
 	for i := range *vec {
 		(*vec)[i] = 0
 	}
 	featurePool.Put(vec)
 }
 
+// EncodeRequest encodes HTTP request metadata into a 64-float feature vector.
 func EncodeRequest(r *http.Request) *[]float32 {
 	vecPtr := GetFeatureVector()
 	vec := *vecPtr
@@ -76,27 +75,23 @@ func EncodeRequest(r *http.Request) *[]float32 {
 		cl = 0
 	}
 	vec[1] = float32(math.Min(math.Log2(1+cl)/30.0, 1.0))
-	
+
 	if r.Header.Get("Authorization") != "" {
 		vec[2] = 1.0
 	}
-	
+
 	pathStr := r.URL.Path
 	vec[3] = float32(math.Min(float64(len(pathStr))/512.0, 1.0))
-	
-	// [New Feature] IP Subnet Hash (internal vs external heuristics)
+
 	ip := strings.Split(r.RemoteAddr, ":")[0]
 	vec[4] = float32(fnv1a(ip)%256) / 255.0
 
-	// [New Feature] User-Agent Categorical Hash (Bot/Mobile/Browser)
 	ua := r.Header.Get("User-Agent")
 	vec[5] = float32(fnv1a(ua)%256) / 255.0
 
-	// [New Feature] Query Parameter density
 	queries := r.URL.Query()
 	vec[6] = float32(math.Min(float64(len(queries))/20.0, 1.0))
 
-	// Hashing path segments + query keys
 	var segments []string
 	if pathTrimmed := strings.Trim(pathStr, "/"); pathTrimmed != "" {
 		segments = strings.Split(pathTrimmed, "/")
@@ -129,19 +124,143 @@ func fnv1a(s string) uint32 {
 }
 
 // ────────────────────────────────────────────────
+// Bounded LRU Inference Cache
+// ────────────────────────────────────────────────
+
+type cacheEntry struct {
+	key    [32]byte
+	logits []float32
+	expiry time.Time
+}
+
+type boundedInferenceCache struct {
+	mu      sync.Mutex
+	maxSize int
+	ttl     time.Duration
+	entries map[[32]byte]*list.Element
+	lru     *list.List
+}
+
+func newBoundedInferenceCache(maxSize int, ttl time.Duration) *boundedInferenceCache {
+	if maxSize <= 0 {
+		maxSize = 4096
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Second
+	}
+	return &boundedInferenceCache{
+		maxSize: maxSize,
+		ttl:     ttl,
+		entries: make(map[[32]byte]*list.Element, maxSize),
+		lru:     list.New(),
+	}
+}
+
+func (c *boundedInferenceCache) get(key [32]byte) ([]float32, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	ent := elem.Value.(*cacheEntry)
+	if time.Now().After(ent.expiry) {
+		c.lru.Remove(elem)
+		delete(c.entries, key)
+		return nil, false
+	}
+	c.lru.MoveToFront(elem)
+	out := make([]float32, len(ent.logits))
+	copy(out, ent.logits)
+	return out, true
+}
+
+func (c *boundedInferenceCache) put(key [32]byte, logits []float32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		ent := elem.Value.(*cacheEntry)
+		ent.logits = append([]float32(nil), logits...)
+		ent.expiry = time.Now().Add(c.ttl)
+		c.lru.MoveToFront(elem)
+		return
+	}
+	if c.lru.Len() >= c.maxSize {
+		oldest := c.lru.Back()
+		if oldest != nil {
+			c.lru.Remove(oldest)
+			delete(c.entries, oldest.Value.(*cacheEntry).key)
+		}
+	}
+	ent := &cacheEntry{
+		key:    key,
+		logits: append([]float32(nil), logits...),
+		expiry: time.Now().Add(c.ttl),
+	}
+	elem := c.lru.PushFront(ent)
+	c.entries[key] = elem
+}
+
+func hashFloatFeatures(features []float32, numOutputs int) [32]byte {
+	h := sha256.New()
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], uint32(numOutputs))
+	_, _ = h.Write(buf[:])
+	for _, v := range features {
+		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(v))
+		_, _ = h.Write(buf[:])
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func hashRequestCandidates(r *http.Request, candidates []CandidateSchema) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(r.Method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(r.URL.Path))
+	_, _ = h.Write([]byte{0})
+	if r.Header.Get("Authorization") != "" {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	var buf [8]byte
+	cl := r.ContentLength
+	if cl < 0 {
+		cl = 0
+	}
+	// Bucket content length by log2 so similar payload sizes reuse cache safely.
+	bucket := uint64(0)
+	if cl > 0 {
+		bucket = uint64(math.Log2(1 + float64(cl)))
+	}
+	binary.LittleEndian.PutUint64(buf[:], bucket)
+	_, _ = h.Write(buf[:])
+	for _, c := range candidates {
+		_, _ = h.Write([]byte(c.Name))
+		_, _ = h.Write([]byte{0})
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// ────────────────────────────────────────────────
 // Calibrated Softmax
 // ────────────────────────────────────────────────
 
+// CalibratedSoftmax applies temperature scaling and softmax over logits.
 func CalibratedSoftmax(logits []float32, temperature float64) (probs []float32, topIdx int, topProb float64) {
+	n := len(logits)
+	if n == 0 {
+		return nil, -1, 0
+	}
 	if temperature <= 0 {
 		temperature = 1.0
 	}
-	// LOGGING FOR DEBUGGING
-	if true { // Log EVERY request for debugging
-		fmt.Printf("[debug] Raw logits from ONNX: %v\n", logits)
-	}
 
-	n := len(logits)
 	probs = make([]float32, n)
 	maxLogit := float64(logits[0])
 	for i := 1; i < n; i++ {
@@ -166,23 +285,29 @@ func CalibratedSoftmax(logits []float32, temperature float64) (probs []float32, 
 			topIdx = i
 		}
 	}
-	if true {
-		fmt.Printf("[debug] Temperature: %f, topIdx: %d, topProb: %f\n", temperature, topIdx, topProb)
-	}
 	return probs, topIdx, topProb
 }
 
+// ────────────────────────────────────────────────
+// Inference Worker Pool & Engine
+// ────────────────────────────────────────────────
+
+// InferenceRequest represents one bounded worker-pool job.
 type InferenceRequest struct {
-	Features []float32
-	Result   chan<- InferenceResult
+	Features   []float32
+	Sequence   *LayaSequence
+	NumOutputs int
+	Result     chan<- InferenceResult
 }
 
+// InferenceResult holds the logits produced by a worker.
 type InferenceResult struct {
 	Logits []float32
 	Err    error
 }
 
-// LayaEngine wraps the ONNX Runtime session or mock.
+// LayaEngine wraps the ONNX Runtime session pool (real transformer or legacy 64-float)
+// and deterministic mock fallback.
 type LayaEngine struct {
 	cfg         *config.Config
 	numBackends int
@@ -192,103 +317,169 @@ type LayaEngine struct {
 
 	ortInitialized bool
 	useMock        bool
+	schema         schemaMode
+	tokenizer      *Tokenizer
+	cache          *boundedInferenceCache
+	ort            *ortPool
 }
 
+// NewLayaEngine initializes the inference engine and starts the bounded worker pool.
 func NewLayaEngine(cfg *config.Config, numBackends int) (*LayaEngine, error) {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
+	if numBackends < 1 {
+		numBackends = 1
+	}
+
+	workers := cfg.InferenceWorkers
+	if workers < 1 {
+		workers = 1
+	}
+
 	e := &LayaEngine{
 		cfg:         cfg,
 		numBackends: numBackends,
-		reqCh:       make(chan InferenceRequest, cfg.InferenceWorkers*4),
+		reqCh:       make(chan InferenceRequest, workers*4),
+		cache:       newBoundedInferenceCache(cfg.InferenceCacheSize, cfg.InferenceCacheTTL),
 	}
 
 	if !cfg.EnableAIRouting {
 		e.useMock = true
-		e.startWorkers()
+		e.startWorkers(workers)
 		return e, nil
 	}
 
 	if err := e.initORT(); err != nil {
-		fmt.Printf("[laya] WARN: ONNX init failed (%v), falling back to mock inference\n", err)
+		log.Printf("[laya] WARN: ONNX init failed (%v), falling back to mock inference", err)
 		e.useMock = true
+	} else if e.schema == schemaTransformer {
+		tokPath := cfg.TokenizerPath
+		if tokPath == "" {
+			tokPath = "laya-typed-decisions/tokenizer/tokenizer.json"
+		}
+		tok, err := LoadTokenizer(tokPath)
+		if err != nil {
+			log.Printf("[laya] WARN: tokenizer load failed (%v), falling back to mock inference", err)
+			e.cleanupORT()
+			e.ortInitialized = false
+			e.useMock = true
+		} else {
+			e.tokenizer = tok
+		}
 	}
 
-	e.startWorkers()
+	e.startWorkers(workers)
 	return e, nil
 }
 
-func (e *LayaEngine) startWorkers() {
-	workers := e.cfg.InferenceWorkers
-	if workers < 1 {
-		workers = 1
-	}
+func (e *LayaEngine) startWorkers(workers int) {
 	for i := 0; i < workers; i++ {
 		e.wg.Add(1)
 		go e.worker(i)
 	}
 }
 
-func (e *LayaEngine) worker(id int) {
+func (e *LayaEngine) worker(_ int) {
 	defer e.wg.Done()
 	for req := range e.reqCh {
 		var res InferenceResult
-		if e.useMock {
-			res = e.mockInfer(req.Features)
-		} else {
+		switch {
+		case e.useMock:
+			res = e.mockInfer(req.Features, req.NumOutputs)
+		case e.schema == schemaTransformer && req.Sequence != nil:
+			res = e.ortInferTransformer(req.Sequence)
+		default:
 			res = e.ortInfer(req.Features)
 		}
 		req.Result <- res
 	}
 }
 
-func (e *LayaEngine) mockInfer(features []float32) InferenceResult {
-	logits := make([]float32, e.numBackends)
+func (e *LayaEngine) mockInfer(features []float32, numOutputs int) InferenceResult {
+	if numOutputs <= 0 {
+		numOutputs = e.numBackends
+	}
+	logits := make([]float32, numOutputs)
+	if len(features) < 2 {
+		return InferenceResult{Logits: logits}
+	}
 	methodCode := features[0]
 	contentWeight := features[1]
 
 	switch {
 	case methodCode >= 4:
-		if e.numBackends >= 3 {
+		if numOutputs >= 3 {
 			logits[2] = 3.0
+		} else if numOutputs >= 1 {
+			logits[0] = 3.0
 		}
 	case contentWeight > 0.5:
 		logits[0] = 3.0
 	default:
-		if e.numBackends >= 2 {
+		if numOutputs >= 2 {
 			logits[1] = 3.0
 		}
 	}
 	return InferenceResult{Logits: logits}
 }
 
+// Infer runs legacy 64-float feature inference through the bounded worker pool.
 func (e *LayaEngine) Infer(ctx context.Context, features []float32) ([]float32, error) {
-	// 1. Check Inference Cache (O(1) fast-path)
-	var key [MaxTokenLen]float32
-	copy(key[:], features)
-	
-	if val, ok := inferenceCache.Load(key); ok {
-		entry := val.(cacheEntry)
-		if time.Now().Before(entry.Expiry) {
-			// Cache HIT
-			cachedLogits := make([]float32, len(entry.Logits))
-			copy(cachedLogits, entry.Logits[:])
-			return cachedLogits, nil
-		} else {
-			inferenceCache.Delete(key) // Evict expired
-		}
+	return e.inferWithCount(ctx, features, e.numBackends)
+}
+
+func (e *LayaEngine) inferWithCount(ctx context.Context, features []float32, numOutputs int) ([]float32, error) {
+	key := hashFloatFeatures(features, numOutputs)
+	if cached, ok := e.cache.get(key); ok {
+		return cached, nil
 	}
 
-	// 2. Lock-free Submission
 	resultCh := make(chan InferenceResult, 1)
-	req := InferenceRequest{Features: features, Result: resultCh}
-	
-	// Immediate fallback if all workers are saturated (no waiting)
+	req := InferenceRequest{Features: features, NumOutputs: numOutputs, Result: resultCh}
+	logits, err := e.submitAndWait(ctx, req, resultCh)
+	if err == nil && len(logits) == numOutputs {
+		e.cache.put(key, logits)
+	}
+	return logits, err
+}
+
+// InferCandidates runs AI inference for a candidate slice (at most 15 backends).
+// When the real Laya transformer ONNX model is loaded, it tokenizes the request
+// against the candidate schemas; otherwise it uses the 64-float / mock path.
+func (e *LayaEngine) InferCandidates(ctx context.Context, r *http.Request, candidates []CandidateSchema) ([]float32, error) {
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no candidate backends provided")
+	}
+
+	if !e.useMock && e.schema == schemaTransformer && e.tokenizer != nil {
+		key := hashRequestCandidates(r, candidates)
+		if cached, ok := e.cache.get(key); ok && len(cached) == len(candidates) {
+			return cached, nil
+		}
+
+		seq := BuildLayaSequence(e.tokenizer, r, candidates, e.cfg.MaxSeqLen, e.cfg.HeadMaxLen)
+		resultCh := make(chan InferenceResult, 1)
+		req := InferenceRequest{Sequence: &seq, NumOutputs: len(candidates), Result: resultCh}
+		logits, err := e.submitAndWait(ctx, req, resultCh)
+		if err == nil && len(logits) == len(candidates) {
+			e.cache.put(key, logits)
+		}
+		return logits, err
+	}
+
+	featuresPtr := EncodeRequest(r)
+	defer PutFeatureVector(featuresPtr)
+	return e.inferWithCount(ctx, *featuresPtr, len(candidates))
+}
+
+func (e *LayaEngine) submitAndWait(ctx context.Context, req InferenceRequest, resultCh <-chan InferenceResult) ([]float32, error) {
 	select {
 	case e.reqCh <- req:
 	default:
-		return nil, fmt.Errorf("worker pool saturated, immediate fallback")
+		return nil, fmt.Errorf("inference worker pool saturated")
 	}
 
-	// 3. Wait for result (with hard timeout to prevent deadlocks)
 	timeout := e.cfg.InferenceTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Millisecond
@@ -298,14 +489,8 @@ func (e *LayaEngine) Infer(ctx context.Context, features []float32) ([]float32, 
 
 	select {
 	case res := <-resultCh:
-		if res.Err == nil && len(res.Logits) == e.numBackends && e.numBackends <= 3 {
-			// Save to Cache for future requests (10-second TTL)
-			var logitsArr [3]float32
-			copy(logitsArr[:], res.Logits)
-			inferenceCache.Store(key, cacheEntry{
-				Logits: logitsArr,
-				Expiry: time.Now().Add(10 * time.Second),
-			})
+		if e.cfg.DebugInference && res.Err == nil {
+			log.Printf("[laya-debug] logits=%v", res.Logits)
 		}
 		return res.Logits, res.Err
 	case <-timer.C:
@@ -315,14 +500,32 @@ func (e *LayaEngine) Infer(ctx context.Context, features []float32) ([]float32, 
 	}
 }
 
+// Shutdown stops accepting jobs, waits for workers up to GracefulShutdownTimeout,
+// and cleans up ONNX Runtime resources.
 func (e *LayaEngine) Shutdown() {
 	e.closeOnce.Do(func() {
 		close(e.reqCh)
-		e.wg.Wait()
-		e.cleanupORT()
+
+		done := make(chan struct{})
+		go func() {
+			e.wg.Wait()
+			close(done)
+		}()
+
+		timeout := e.cfg.GracefulShutdownTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		select {
+		case <-done:
+			e.cleanupORT()
+		case <-time.After(timeout):
+			log.Printf("[laya] WARN: inference worker shutdown timed out after %s", timeout)
+		}
 	})
 }
 
+// IsMock reports whether the engine is running in deterministic mock mode.
 func (e *LayaEngine) IsMock() bool {
 	return e.useMock
 }

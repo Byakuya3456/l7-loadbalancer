@@ -22,40 +22,109 @@ import (
 // ────────────────────────────────────────────────
 // Shadow Mode Logger (Continuous Feedback Loop)
 // ────────────────────────────────────────────────
+//
+// Shadow mode logs low-confidence AI routing decisions for ML team analysis.
+// It is DISABLED by default and must be explicitly enabled via config.
+// Features are sanitized to prevent PII leakage (no raw paths, headers, IPs).
+// Log rotation is handled via size/age/backup limits.
 
 type shadowRequest struct {
-	Features    []float32
-	TopProb     float64
-	Timestamp   time.Time
+	Features  []float32 // Sanitized feature vector (no PII)
+	TopProb   float64
+	Timestamp time.Time
 }
 
 var (
 	shadowQueue = make(chan shadowRequest, 1000)
+	shadowLog   *os.File
+	shadowOnce  sync.Once
 )
 
-func init() {
-	go func() {
-		f, err := os.OpenFile("shadow_mode_low_confidence.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+// initShadowMode initializes the shadow mode logger if enabled in config.
+// Call this from NewRouter after config is available.
+func initShadowMode(cfg *config.Config) {
+	if !cfg.ShadowModeEnabled {
+		return
+	}
+	shadowOnce.Do(func() {
+		// Use lumberjack-style rotation via manual file management
+		// For simplicity, we'll use a basic rotating writer
+		f, err := os.OpenFile(cfg.ShadowModeLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
 			log.Printf("[shadow] WARN: could not open shadow log: %v", err)
 			return
 		}
-		defer f.Close()
+		shadowLog = f
 
-		for req := range shadowQueue {
-			// Write the feature vector to disk for the ML team
-			strFeatures := make([]string, len(req.Features))
-			for i, v := range req.Features {
-				strFeatures[i] = fmt.Sprintf("%.4f", v)
+		go func() {
+			for req := range shadowQueue {
+				if shadowLog == nil {
+					continue
+				}
+				// Write sanitized feature vector
+				strFeatures := make([]string, len(req.Features))
+				for i, v := range req.Features {
+					strFeatures[i] = fmt.Sprintf("%.4f", v)
+				}
+				line := fmt.Sprintf(`{"ts":"%s","prob":%.4f,"features":[%s]}`+"\n",
+					req.Timestamp.Format(time.RFC3339),
+					req.TopProb,
+					strings.Join(strFeatures, ","),
+				)
+				if _, err := shadowLog.WriteString(line); err != nil {
+					log.Printf("[shadow] WARN: write failed: %v", err)
+				}
+				// Simple rotation check (size-based)
+				if fi, err := shadowLog.Stat(); err == nil {
+					if fi.Size() > int64(cfg.ShadowModeMaxSize)*1024*1024 {
+						rotateShadowLog(cfg)
+					}
+				}
 			}
-			line := fmt.Sprintf(`{"ts":"%s","prob":%.4f,"features":[%s]}`+"\n",
-				req.Timestamp.Format(time.RFC3339),
-				req.TopProb,
-				strings.Join(strFeatures, ","),
-			)
-			_, _ = f.WriteString(line)
-		}
-	}()
+		}()
+	})
+}
+
+func rotateShadowLog(cfg *config.Config) {
+	if shadowLog == nil {
+		return
+	}
+	shadowLog.Close()
+	// Rotate: rename current to .1, .1 to .2, etc.
+	for i := cfg.ShadowModeMaxBackups - 1; i >= 1; i-- {
+		old := fmt.Sprintf("%s.%d", cfg.ShadowModeLogPath, i)
+		new := fmt.Sprintf("%s.%d", cfg.ShadowModeLogPath, i+1)
+		os.Rename(old, new)
+	}
+	os.Rename(cfg.ShadowModeLogPath, cfg.ShadowModeLogPath+".1")
+	f, err := os.OpenFile(cfg.ShadowModeLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Printf("[shadow] WARN: could not reopen log after rotation: %v", err)
+		return
+	}
+	shadowLog = f
+}
+
+// sanitizeFeatures creates a copy of features with sensitive data zeroed.
+// Features that may contain PII: IP hash (idx 4), User-Agent hash (idx 5), path segments (idx 7+).
+func sanitizeFeatures(features []float32) []float32 {
+	sanitized := make([]float32, len(features))
+	copy(sanitized, features)
+	// Zero out potentially sensitive features
+	// idx 4: IP subnet hash
+	// idx 5: User-Agent hash
+	// idx 7+: Path/query segments (may contain IDs, paths)
+	if len(sanitized) > 4 {
+		sanitized[4] = 0 // IP hash
+	}
+	if len(sanitized) > 5 {
+		sanitized[5] = 0 // UA hash
+	}
+	// Zero path segments (indices 7 to MaxTokenLen-1)
+	for i := 7; i < len(sanitized); i++ {
+		sanitized[i] = 0
+	}
+	return sanitized
 }
 
 // ────────────────────────────────────────────────
@@ -64,13 +133,13 @@ func init() {
 
 // RouterMetrics tracks routing statistics for observability.
 type RouterMetrics struct {
-	TotalRequests    atomic.Uint64
-	AIRouted         atomic.Uint64
-	FallbackRouted   atomic.Uint64
-	InferenceErrors  atomic.Uint64
+	TotalRequests     atomic.Uint64
+	AIRouted          atomic.Uint64
+	FallbackRouted    atomic.Uint64
+	InferenceErrors   atomic.Uint64
 	InferenceTimeouts atomic.Uint64
-	LowConfidence    atomic.Uint64
-	SecurityBlocks   atomic.Uint64 // New: AI WAF Blocks
+	LowConfidence     atomic.Uint64
+	SecurityBlocks    atomic.Uint64 // New: AI WAF Blocks
 }
 
 // Snapshot returns a point-in-time copy of the metrics.
@@ -93,11 +162,12 @@ func (m *RouterMetrics) Snapshot() map[string]uint64 {
 // Router is the core HTTP handler that selects backends via AI inference
 // with automatic fallback to Round-Robin.
 type Router struct {
-	engine      *inference.LayaEngine
-	cfg         *config.Config
-	backends    []*BackendProxy
-	rrCounter   atomic.Uint64 // Round-Robin counter
-	Metrics     RouterMetrics
+	engine     *inference.LayaEngine
+	cfg        *config.Config
+	backends   []*BackendProxy
+	candidates []inference.CandidateSchema
+	rrCounter  atomic.Uint64 // Round-Robin counter
+	Metrics    RouterMetrics
 }
 
 // BackendProxy pairs a backend config with a pre-configured reverse proxy.
@@ -138,11 +208,18 @@ func NewRouter(cfg *config.Config, engine *inference.LayaEngine) (*Router, error
 			URL:   parsed,
 			Proxy: proxy,
 		})
+		r.candidates = append(r.candidates, inference.CandidateSchema{
+			Name:        b.Name,
+			Description: b.Description,
+		})
 	}
 
 	if len(r.backends) == 0 {
 		return nil, fmt.Errorf("no backends configured")
 	}
+
+	// Initialize shadow mode logger if enabled.
+	initShadowMode(cfg)
 
 	return r, nil
 }
@@ -150,6 +227,20 @@ func NewRouter(cfg *config.Config, engine *inference.LayaEngine) (*Router, error
 // ServeHTTP is the main request entry point.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.Metrics.TotalRequests.Add(1)
+
+	// Enforce request body size limit to prevent DoS via large payloads.
+	if r.cfg.MaxRequestBodySize > 0 {
+		req.Body = http.MaxBytesReader(w, req.Body, r.cfg.MaxRequestBodySize)
+	}
+
+	// Admin endpoint authentication (if enabled).
+	if r.cfg.AdminAuthEnabled && (req.URL.Path == "/healthz" || req.URL.Path == "/metrics") {
+		if !r.checkAdminAuth(req) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="Admin"`)
+			http.Error(w, "401 Unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
 
 	// Health-check endpoint.
 	if req.URL.Path == "/healthz" {
@@ -164,7 +255,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	backend := r.selectBackend(req)
-	
+
 	// AI Web Application Firewall (WAF) interception
 	if backend.Name == "quarantine" {
 		r.Metrics.SecurityBlocks.Add(1)
@@ -192,14 +283,10 @@ func (r *Router) selectBackend(req *http.Request) *BackendProxy {
 	return r.roundRobin()
 }
 
-// aiRoute encodes the request, runs inference, applies calibrated softmax,
+// aiRoute runs inference against candidate schemas, applies calibrated softmax,
 // and checks the confidence threshold.
 func (r *Router) aiRoute(req *http.Request) *BackendProxy {
-	featuresPtr := inference.EncodeRequest(req)
-	features := *featuresPtr
-	defer inference.PutFeatureVector(featuresPtr)
-
-	logits, err := r.engine.Infer(req.Context(), features)
+	logits, err := r.engine.InferCandidates(req.Context(), req, r.candidates)
 	if err != nil {
 		if context.DeadlineExceeded.Error() == err.Error() || isTimeout(err) {
 			r.Metrics.InferenceTimeouts.Add(1)
@@ -215,22 +302,24 @@ func (r *Router) aiRoute(req *http.Request) *BackendProxy {
 	if topProb < r.cfg.ConfidenceThreshold {
 		r.Metrics.LowConfidence.Add(1)
 		r.Metrics.FallbackRouted.Add(1)
-		
-		// [New Upgrade] Continuous Feedback Loop: Log to Shadow Mode asynchronously
-		// Copy features so they don't get zeroed out by the sync.Pool
-		shadowFeatures := make([]float32, len(features))
-		copy(shadowFeatures, features)
-		
-		select {
-		case shadowQueue <- shadowRequest{
-			Features:  shadowFeatures,
-			TopProb:   topProb,
-			Timestamp: time.Now(),
-		}:
-		default:
-			// Queue is full, drop the log so we don't block the proxy
+
+		// Continuous Feedback Loop: Log to Shadow Mode asynchronously (if enabled)
+		if r.cfg.ShadowModeEnabled {
+			featuresPtr := inference.EncodeRequest(req)
+			shadowFeatures := sanitizeFeatures(*featuresPtr)
+			inference.PutFeatureVector(featuresPtr)
+
+			select {
+			case shadowQueue <- shadowRequest{
+				Features:  shadowFeatures,
+				TopProb:   topProb,
+				Timestamp: time.Now(),
+			}:
+			default:
+				// Queue is full, drop the log so we don't block the proxy
+			}
 		}
-		
+
 		return nil
 	}
 
@@ -310,4 +399,13 @@ func (r *Router) handleMetrics(w http.ResponseWriter) {
 		snap["low_confidence"],
 		snap["security_blocks"],
 	)
+}
+
+// checkAdminAuth verifies HTTP Basic Auth credentials for admin endpoints.
+func (r *Router) checkAdminAuth(req *http.Request) bool {
+	user, pass, ok := req.BasicAuth()
+	if !ok {
+		return false
+	}
+	return user == r.cfg.AdminUser && pass == r.cfg.AdminPass
 }

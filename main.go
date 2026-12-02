@@ -22,37 +22,87 @@ import (
 
 func main() {
 	// ── CLI flags ─────────────────────────────────
-	listenAddr := flag.String("listen", ":8080", "Proxy listen address")
-	modelPath := flag.String("model", "models/laya_l7_quantized.onnx", "Path to quantized ONNX model")
-	ortLib := flag.String("ort-lib", "", "Path to ONNX Runtime shared library")
-	workers := flag.Int("workers", 4, "Inference worker pool size")
-	timeout := flag.Duration("timeout", 10*time.Millisecond, "Inference timeout per request")
-	confidence := flag.Float64("confidence", 0.85, "Minimum AI confidence threshold")
-	temperature := flag.Float64("temperature", 1.0, "Softmax temperature scaling")
-	enableAI := flag.Bool("ai", true, "Enable AI-based routing (false = pure Round-Robin)")
+	defaults := config.DefaultConfig()
+	configPath := flag.String("config", "", "Path to unified YAML configuration file")
+	listenAddr := flag.String("listen", defaults.ListenAddr, "Proxy listen address")
+	modelPath := flag.String("model", defaults.ModelPath, "Path to ONNX model")
+	tokenizerPath := flag.String("tokenizer", defaults.TokenizerPath, "Path to Laya tokenizer.json")
+	ortLib := flag.String("ort-lib", defaults.ONNXLibPath, "Path to ONNX Runtime shared library")
+	workers := flag.Int("workers", defaults.InferenceWorkers, "Inference worker pool size")
+	timeout := flag.Duration("timeout", defaults.InferenceTimeout, "Inference timeout per request")
+	confidence := flag.Float64("confidence", defaults.ConfidenceThreshold, "Minimum AI confidence threshold")
+	temperature := flag.Float64("temperature", defaults.Temperature, "Softmax temperature scaling")
+	enableAI := flag.Bool("ai", defaults.EnableAIRouting, "Enable AI-based routing (false = pure Round-Robin)")
+	debugAI := flag.Bool("debug-ai", defaults.DebugInference, "Enable verbose AI inference debug logging")
+	maxBodySize := flag.Int64("max-body-size", defaults.MaxRequestBodySize, "Maximum request body size in bytes")
+	adminUser := flag.String("admin-user", "", "Admin username for /healthz and /metrics (enables basic auth)")
+	adminPass := flag.String("admin-pass", "", "Admin password for /healthz and /metrics")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate file path (enables HTTPS)")
+	tlsKey := flag.String("tls-key", "", "TLS private key file path (enables HTTPS)")
 	flag.Parse()
 
-	// ── Build config ──────────────────────────────
+	// ── Build config (Defaults -> YAML -> Env -> Explicit CLI Flags) ──
 	cfg := config.DefaultConfig()
-	cfg.ListenAddr = *listenAddr
-	cfg.ModelPath = *modelPath
-	cfg.ONNXLibPath = *ortLib
-	cfg.InferenceWorkers = *workers
-	cfg.InferenceTimeout = *timeout
-	cfg.ConfidenceThreshold = *confidence
-	cfg.Temperature = *temperature
-	cfg.EnableAIRouting = *enableAI
+	if *configPath != "" {
+		loaded, err := config.LoadFromYAML(*configPath, cfg)
+		if err != nil {
+			log.Fatalf("[main] failed to load YAML config: %v", err)
+		}
+		cfg = loaded
+	}
+
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "listen":
+			cfg.ListenAddr = *listenAddr
+		case "model":
+			cfg.ModelPath = *modelPath
+		case "tokenizer":
+			cfg.TokenizerPath = *tokenizerPath
+		case "ort-lib":
+			cfg.ONNXLibPath = *ortLib
+		case "workers":
+			cfg.InferenceWorkers = *workers
+		case "timeout":
+			cfg.InferenceTimeout = *timeout
+		case "confidence":
+			cfg.ConfidenceThreshold = *confidence
+		case "temperature":
+			cfg.Temperature = *temperature
+		case "ai":
+			cfg.EnableAIRouting = *enableAI
+		case "debug-ai":
+			cfg.DebugInference = *debugAI
+		case "max-body-size":
+			cfg.MaxRequestBodySize = *maxBodySize
+		case "admin-user":
+			cfg.AdminUser = *adminUser
+		case "admin-pass":
+			cfg.AdminPass = *adminPass
+		case "tls-cert":
+			cfg.TLSCertFile = *tlsCert
+		case "tls-key":
+			cfg.TLSKeyFile = *tlsKey
+		}
+	})
+	if cfg.AdminUser != "" && cfg.AdminPass != "" {
+		cfg.AdminAuthEnabled = true
+	}
 
 	// Allow backend override via environment (comma-separated).
 	if envBackends := os.Getenv("LB_BACKENDS"); envBackends != "" {
 		cfg.Backends = parseEnvBackends(envBackends)
 	}
 
-	// [Architecture Constraint] Cap backends at 15 to fit within token head budget
-	// of the single-forward-pass transformer and avoid output layer allocation faults.
+	// [Architecture Constraint] Cap backends at 15 until M1 Registry introduces candidate selection.
 	if len(cfg.Backends) > 15 {
 		log.Printf("[main] WARN: Truncating backends to 15. The Laya decision engine supports a strict maximum of 15 dynamically passed schemas.")
 		cfg.Backends = cfg.Backends[:15]
+	}
+
+	// Validate full configuration and backend URLs (SSRF protection).
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("[main] config validation failed: %v", err)
 	}
 
 	// ── Initialize inference engine ───────────────
@@ -91,7 +141,14 @@ func main() {
 		log.Printf("[main] Backends: %d | Workers: %d | Confidence: %.2f | Temperature: %.2f",
 			len(cfg.Backends), cfg.InferenceWorkers, cfg.ConfidenceThreshold, cfg.Temperature)
 
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		var err error
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			log.Printf("[main] TLS enabled: cert=%s, key=%s", cfg.TLSCertFile, cfg.TLSKeyFile)
+			err = srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[main] server error: %v", err)
 		}
 	}()

@@ -8,9 +8,12 @@ import (
 // Backend represents a single upstream server target, including semantic schema
 // descriptions used dynamically by the Laya ONNX engine at inference time.
 type Backend struct {
-	Name        string `json:"name"`
-	URL         string `json:"url"`
-	Description string `json:"description"` // Semantic meaning used for Dynamic Schema Passing
+	Name        string `json:"name" yaml:"name"`
+	URL         string `json:"url" yaml:"url"`
+	Description string `json:"description" yaml:"description"` // Semantic meaning used for Dynamic Schema Passing
+	Weight      int    `json:"weight,omitempty" yaml:"weight,omitempty"`
+	Region      string `json:"region,omitempty" yaml:"region,omitempty"`
+	Zone        string `json:"zone,omitempty" yaml:"zone,omitempty"`
 }
 
 // Config holds the complete server configuration.
@@ -21,8 +24,11 @@ type Config struct {
 	// Backends is an ordered list of upstream servers.
 	Backends []Backend `json:"backends"`
 
-	// ModelPath is the filesystem path to the quantized ONNX model.
+	// ModelPath is the filesystem path to the ONNX model.
 	ModelPath string `json:"model_path"`
+
+	// TokenizerPath is the filesystem path to HuggingFace tokenizer.json for the Laya transformer.
+	TokenizerPath string `json:"tokenizer_path"`
 
 	// ONNXLibPath is the path to the ONNX Runtime shared library.
 	ONNXLibPath string `json:"onnx_lib_path"`
@@ -41,14 +47,55 @@ type Config struct {
 	// T < 1.0 sharpens, T > 1.0 smooths the distribution. T = 1.0 is neutral.
 	Temperature float64 `json:"temperature"`
 
+	// InferenceCacheSize bounds the number of cached inference decisions (0 uses default 4096).
+	InferenceCacheSize int `json:"inference_cache_size"`
+
+	// InferenceCacheTTL controls how long identical request signatures stay cached.
+	InferenceCacheTTL time.Duration `json:"inference_cache_ttl"`
+
+	// MaxSeqLen and HeadMaxLen configure sequence truncation for transformer ONNX models.
+	MaxSeqLen  int `json:"max_seq_len"`
+	HeadMaxLen int `json:"head_max_len"`
+
+	// DebugInference enables verbose per-request logit/probability debug logs (default false).
+	DebugInference bool `json:"debug_inference"`
+
 	// MaxIdleConnsPerHost controls Keep-Alive connection pooling to each backend.
 	MaxIdleConnsPerHost int `json:"max_idle_conns_per_host"`
+
+	// MaxRequestBodySize is the maximum allowed request body size in bytes.
+	// Requests exceeding this limit will receive 413 Payload Too Large.
+	// Default: 10 MB (10 * 1024 * 1024).
+	MaxRequestBodySize int64 `json:"max_request_body_size"`
 
 	// GracefulShutdownTimeout is the maximum duration to wait for in-flight requests during shutdown.
 	GracefulShutdownTimeout time.Duration `json:"graceful_shutdown_timeout"`
 
 	// EnableAIRouting toggles AI-based routing. When false, pure Round-Robin is used.
 	EnableAIRouting bool `json:"enable_ai_routing"`
+
+	// AdminAuth enables HTTP Basic Auth for admin endpoints (/healthz, /metrics).
+	// If set, both AdminUser and AdminPass must be non-empty.
+	AdminAuthEnabled bool   `json:"admin_auth_enabled"`
+	AdminUser        string `json:"admin_user"`
+	AdminPass        string `json:"admin_pass"`
+
+	// TLSConfig holds TLS certificate and key paths for HTTPS.
+	// If both TLSCertFile and TLSKeyFile are set, the server will use TLS.
+	TLSCertFile string `json:"tls_cert_file"`
+	TLSKeyFile  string `json:"tls_key_file"`
+
+	// BackendURLValidation configures SSRF protection for backend URLs.
+	// If enabled, only URLs with allowed schemes and non-private hosts are accepted.
+	AllowPrivateBackends  bool     `json:"allow_private_backends"`  // Allow RFC1918/localhost (default false)
+	AllowedBackendSchemes []string `json:"allowed_backend_schemes"` // e.g., ["http", "https"] (default both)
+
+	// ShadowModeConfig controls the ML feedback logging (disabled by default).
+	ShadowModeEnabled    bool   `json:"shadow_mode_enabled"`     // Enable shadow mode logging
+	ShadowModeLogPath    string `json:"shadow_mode_log_path"`    // Log file path
+	ShadowModeMaxSize    int    `json:"shadow_mode_max_size"`    // Max log file size in MB (rotation)
+	ShadowModeMaxAge     int    `json:"shadow_mode_max_age"`     // Max log file age in days
+	ShadowModeMaxBackups int    `json:"shadow_mode_max_backups"` // Max rotated files to keep
 }
 
 // DefaultConfig returns a production-grade default configuration.
@@ -56,18 +103,32 @@ func DefaultConfig() *Config {
 	return &Config{
 		ListenAddr: ":8080",
 		Backends: []Backend{
-			{Name: "gpu_cluster", URL: "http://host.docker.internal:9001"},
-			{Name: "standard_nodes", URL: "http://host.docker.internal:9002"},
-			{Name: "quarantine", URL: "http://host.docker.internal:9003"},
+			{Name: "gpu_cluster", URL: "http://host.docker.internal:9001", Description: "High-compute nodes for machine learning APIs"},
+			{Name: "standard_nodes", URL: "http://host.docker.internal:9002", Description: "Standard instances for typical CRUD endpoints"},
+			{Name: "quarantine", URL: "http://host.docker.internal:9003", Description: "Blackhole destination for malicious or WAF-blocked payloads"},
 		},
-		ModelPath:               "models/laya_l7_quantized.onnx",
+		ModelPath:               "models/laya_typed_decisions.int8.onnx",
+		TokenizerPath:           "laya-typed-decisions/tokenizer/tokenizer.json",
 		ONNXLibPath:             "",
 		InferenceWorkers:        4,
 		InferenceTimeout:        10 * time.Millisecond,
 		ConfidenceThreshold:     0.85,
 		Temperature:             1.0,
+		InferenceCacheSize:      4096,
+		InferenceCacheTTL:       10 * time.Second,
+		MaxSeqLen:               512,
+		HeadMaxLen:              256,
+		DebugInference:          false,
 		MaxIdleConnsPerHost:     1000,
+		MaxRequestBodySize:      10 * 1024 * 1024, // 10 MB
 		GracefulShutdownTimeout: 30 * time.Second,
 		EnableAIRouting:         true,
+		AllowPrivateBackends:    false,
+		AllowedBackendSchemes:   []string{"http", "https"},
+		ShadowModeEnabled:       false,
+		ShadowModeLogPath:       "shadow_mode_low_confidence.log",
+		ShadowModeMaxSize:       100, // 100 MB
+		ShadowModeMaxAge:        30,  // 30 days
+		ShadowModeMaxBackups:    10,
 	}
 }
