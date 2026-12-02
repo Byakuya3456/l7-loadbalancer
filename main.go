@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
 	"github.com/l7-loadbalancer/inference"
 	"github.com/l7-loadbalancer/proxy"
@@ -94,19 +95,33 @@ func main() {
 		cfg.Backends = parseEnvBackends(envBackends)
 	}
 
-	// [Architecture Constraint] Cap backends at 15 until M1 Registry introduces candidate selection.
-	if len(cfg.Backends) > 15 {
-		log.Printf("[main] WARN: Truncating backends to 15. The Laya decision engine supports a strict maximum of 15 dynamically passed schemas.")
-		cfg.Backends = cfg.Backends[:15]
-	}
-
 	// Validate full configuration and backend URLs (SSRF protection).
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("[main] config validation failed: %v", err)
 	}
 
+	// ── Initialize unified backend registry ───────
+	reg := backend.NewRegistry()
+	for _, b := range cfg.Backends {
+		if _, err := reg.Register(backend.BackendSpec{
+			Name:        b.Name,
+			URL:         b.URL,
+			Description: b.Description,
+			Source:      backend.SourceConfig,
+			Weight:      b.Weight,
+			Region:      b.Region,
+			Zone:        b.Zone,
+		}); err != nil {
+			log.Fatalf("[main] failed to register backend %s: %v", b.Name, err)
+		}
+	}
+
 	// ── Initialize inference engine ───────────────
-	engine, err := inference.NewLayaEngine(cfg, len(cfg.Backends))
+	candidateBudget := len(cfg.Backends)
+	if candidateBudget > backend.DefaultMaxONNXCandidates {
+		candidateBudget = backend.DefaultMaxONNXCandidates
+	}
+	engine, err := inference.NewLayaEngine(cfg, candidateBudget)
 	if err != nil {
 		log.Fatalf("[main] failed to initialize inference engine: %v", err)
 	}
@@ -120,7 +135,7 @@ func main() {
 	}
 
 	// ── Initialize proxy router ───────────────────
-	router, err := proxy.NewRouter(cfg, engine)
+	router, err := proxy.NewRouterWithRegistry(cfg, engine, reg)
 	if err != nil {
 		log.Fatalf("[main] failed to initialize router: %v", err)
 	}

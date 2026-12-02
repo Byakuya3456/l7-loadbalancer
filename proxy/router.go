@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
 	"github.com/l7-loadbalancer/inference"
 )
@@ -160,68 +161,114 @@ func (m *RouterMetrics) Snapshot() map[string]uint64 {
 // ────────────────────────────────────────────────
 
 // Router is the core HTTP handler that selects backends via AI inference
-// with automatic fallback to Round-Robin.
+// with automatic fallback to Round-Robin, backed by a unified Backend Registry.
 type Router struct {
-	engine     *inference.LayaEngine
-	cfg        *config.Config
-	backends   []*BackendProxy
-	candidates []inference.CandidateSchema
-	rrCounter  atomic.Uint64 // Round-Robin counter
-	Metrics    RouterMetrics
+	engine    *inference.LayaEngine
+	cfg       *config.Config
+	registry  *backend.Registry
+	proxyPool sync.Map // map[string]*BackendProxy keyed by backend ID
+	rrCounter atomic.Uint64
+	Metrics   RouterMetrics
 }
 
-// BackendProxy pairs a backend config with a pre-configured reverse proxy.
+// BackendProxy pairs a backend identity with a pre-configured reverse proxy.
 type BackendProxy struct {
-	Name  string
-	URL   *url.URL
-	Proxy *httputil.ReverseProxy
+	ID     string
+	Name   string
+	RawURL string
+	URL    *url.URL
+	Proxy  *httputil.ReverseProxy
 }
 
-// NewRouter initializes the router, creating a connection-pooled reverse proxy
-// per backend.
+// NewRouter initializes the router, creating a Registry seeded from cfg.Backends.
 func NewRouter(cfg *config.Config, engine *inference.LayaEngine) (*Router, error) {
-	r := &Router{
-		engine: engine,
-		cfg:    cfg,
+	if len(cfg.Backends) == 0 {
+		return nil, fmt.Errorf("no backends configured")
 	}
-
+	reg := backend.NewRegistry()
 	for _, b := range cfg.Backends {
-		parsed, err := url.Parse(b.URL)
-		if err != nil {
+		if _, err := reg.Register(backend.BackendSpec{
+			Name:        b.Name,
+			URL:         b.URL,
+			Description: b.Description,
+			Source:      backend.SourceConfig,
+			Weight:      b.Weight,
+			Region:      b.Region,
+			Zone:        b.Zone,
+		}); err != nil {
 			return nil, fmt.Errorf("invalid backend URL %q: %w", b.URL, err)
 		}
+	}
+	return NewRouterWithRegistry(cfg, engine, reg)
+}
 
-		transport := &http.Transport{
-			MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
-			MaxIdleConns:        cfg.MaxIdleConnsPerHost * 2,
-			IdleConnTimeout:     90 * time.Second,
-			DisableCompression:  false,
-			ForceAttemptHTTP2:   true,
-		}
-
-		proxy := httputil.NewSingleHostReverseProxy(parsed)
-		proxy.Transport = transport
-		proxy.ErrorHandler = r.proxyErrorHandler
-
-		r.backends = append(r.backends, &BackendProxy{
-			Name:  b.Name,
-			URL:   parsed,
-			Proxy: proxy,
-		})
-		r.candidates = append(r.candidates, inference.CandidateSchema{
-			Name:        b.Name,
-			Description: b.Description,
-		})
+// NewRouterWithRegistry initializes a Router backed by an existing Registry.
+func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg *backend.Registry) (*Router, error) {
+	if reg == nil {
+		return nil, fmt.Errorf("registry must not be nil")
+	}
+	r := &Router{
+		engine:   engine,
+		cfg:      cfg,
+		registry: reg,
 	}
 
-	if len(r.backends) == 0 {
-		return nil, fmt.Errorf("no backends configured")
+	snap := reg.Snapshot()
+	for _, b := range snap.All {
+		if _, err := r.getOrCreateProxy(b); err != nil {
+			return nil, err
+		}
 	}
 
 	// Initialize shadow mode logger if enabled.
 	initShadowMode(cfg)
 
 	return r, nil
+}
+
+// Registry returns the underlying backend Registry.
+func (r *Router) Registry() *backend.Registry {
+	return r.registry
+}
+
+func (r *Router) getOrCreateProxy(b *backend.Backend) (*BackendProxy, error) {
+	if v, ok := r.proxyPool.Load(b.ID); ok {
+		bp := v.(*BackendProxy)
+		if bp.RawURL == b.URL {
+			return bp, nil
+		}
+	}
+
+	parsed := b.ParsedURL
+	if parsed == nil {
+		var err error
+		parsed, err = url.Parse(b.URL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid backend URL %q: %w", b.URL, err)
+		}
+	}
+
+	transport := &http.Transport{
+		MaxIdleConnsPerHost: r.cfg.MaxIdleConnsPerHost,
+		MaxIdleConns:        r.cfg.MaxIdleConnsPerHost * 2,
+		IdleConnTimeout:     90 * time.Second,
+		DisableCompression:  false,
+		ForceAttemptHTTP2:   true,
+	}
+
+	rp := httputil.NewSingleHostReverseProxy(parsed)
+	rp.Transport = transport
+	rp.ErrorHandler = r.proxyErrorHandler
+
+	bp := &BackendProxy{
+		ID:     b.ID,
+		Name:   b.Name,
+		RawURL: b.URL,
+		URL:    parsed,
+		Proxy:  rp,
+	}
+	r.proxyPool.Store(b.ID, bp)
+	return bp, nil
 }
 
 // ServeHTTP is the main request entry point.
@@ -254,39 +301,60 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	backend := r.selectBackend(req)
+	snap := r.registry.Snapshot()
+	selected := r.selectBackend(req, snap)
+	if selected == nil {
+		http.Error(w, "Service Unavailable: no eligible backends", http.StatusServiceUnavailable)
+		return
+	}
 
 	// AI Web Application Firewall (WAF) interception
-	if backend.Name == "quarantine" {
+	if selected.Name == "quarantine" {
 		r.Metrics.SecurityBlocks.Add(1)
 		http.Error(w, "403 Forbidden: Blocked by AI Security Policy", http.StatusForbidden)
 		return
 	}
 
-	backend.Proxy.ServeHTTP(w, req)
-}
-
-// selectBackend uses AI inference when enabled and confident; otherwise falls
-// back to Round-Robin.
-func (r *Router) selectBackend(req *http.Request) *BackendProxy {
-	if r.cfg.EnableAIRouting && r.engine != nil && !r.engine.IsMock() {
-		if backend := r.aiRoute(req); backend != nil {
-			return backend
-		}
-	} else if r.cfg.EnableAIRouting && r.engine != nil && r.engine.IsMock() {
-		// Mock mode — still exercise the inference path for testing.
-		if backend := r.aiRoute(req); backend != nil {
-			return backend
-		}
+	bp, err := r.getOrCreateProxy(selected)
+	if err != nil {
+		r.proxyErrorHandler(w, req, err)
+		return
 	}
 
-	return r.roundRobin()
+	if selected.Counters != nil {
+		selected.Counters.ActiveConnections.Add(1)
+		selected.Counters.TotalRequests.Add(1)
+		defer selected.Counters.ActiveConnections.Add(-1)
+	}
+
+	bp.Proxy.ServeHTTP(w, req)
 }
 
-// aiRoute runs inference against candidate schemas, applies calibrated softmax,
+// selectBackend uses AI inference over <= 15 ranked candidates when enabled and
+// confident; otherwise falls back to Round-Robin over eligible backends.
+func (r *Router) selectBackend(req *http.Request, snap *backend.BackendSnapshot) *backend.Backend {
+	if r.cfg.EnableAIRouting && r.engine != nil {
+		if b := r.aiRoute(req, snap); b != nil {
+			return b
+		}
+	}
+	return r.roundRobin(snap)
+}
+
+// aiRoute selects up to 15 eligible candidates, runs inference, applies calibrated softmax,
 // and checks the confidence threshold.
-func (r *Router) aiRoute(req *http.Request) *BackendProxy {
-	logits, err := r.engine.InferCandidates(req.Context(), req, r.candidates)
+func (r *Router) aiRoute(req *http.Request, snap *backend.BackendSnapshot) *backend.Backend {
+	candidates, _ := backend.SelectCandidates(snap, backend.DefaultMaxONNXCandidates)
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	schemas := make([]inference.CandidateSchema, len(candidates))
+	for i, c := range candidates {
+		schemas[i] = c.Schema
+	}
+
+	logits, err := r.engine.InferCandidates(req.Context(), req, schemas)
 	if err != nil {
 		if context.DeadlineExceeded.Error() == err.Error() || isTimeout(err) {
 			r.Metrics.InferenceTimeouts.Add(1)
@@ -323,21 +391,31 @@ func (r *Router) aiRoute(req *http.Request) *BackendProxy {
 		return nil
 	}
 
-	if topIdx < 0 || topIdx >= len(r.backends) {
+	if topIdx < 0 || topIdx >= len(candidates) {
 		r.Metrics.InferenceErrors.Add(1)
 		r.Metrics.FallbackRouted.Add(1)
 		return nil
 	}
 
+	chosen := candidates[topIdx].Backend
+	if !chosen.IsEligible() {
+		r.Metrics.FallbackRouted.Add(1)
+		return nil
+	}
+
 	r.Metrics.AIRouted.Add(1)
-	return r.backends[topIdx]
+	return chosen
 }
 
-// roundRobin performs a simple atomic counter-based round-robin selection.
-func (r *Router) roundRobin() *BackendProxy {
+// roundRobin performs a simple atomic counter-based round-robin selection over eligible backends.
+func (r *Router) roundRobin(snap *backend.BackendSnapshot) *backend.Backend {
+	eligible := snap.Eligible
+	if len(eligible) == 0 {
+		return nil
+	}
 	idx := r.rrCounter.Add(1) - 1
 	r.Metrics.FallbackRouted.Add(1)
-	return r.backends[idx%uint64(len(r.backends))]
+	return eligible[idx%uint64(len(eligible))]
 }
 
 // isTimeout checks if an error contains timeout-related messages.

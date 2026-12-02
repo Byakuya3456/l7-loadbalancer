@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
 	"github.com/l7-loadbalancer/inference"
 )
@@ -309,5 +310,63 @@ func TestConcurrentProxying(t *testing.T) {
 	snap := router.Metrics.Snapshot()
 	if snap["total_requests"] != numReqs {
 		t.Errorf("total_requests: got %d, want %d", snap["total_requests"], numReqs)
+	}
+}
+
+func TestRouter_Over15BackendsAndDynamicDisable(t *testing.T) {
+	const total = 20
+	var servers []*httptest.Server
+	var backends []config.Backend
+	for i := 0; i < total; i++ {
+		n := fmt.Sprintf("node-%02d", i)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Backend", n)
+			w.WriteHeader(http.StatusOK)
+		}))
+		servers = append(servers, srv)
+		backends = append(backends, config.Backend{Name: n, URL: srv.URL})
+	}
+	defer closeServers(servers)
+
+	cfg := config.DefaultConfig()
+	cfg.Backends = backends
+	cfg.EnableAIRouting = true
+	cfg.ConfidenceThreshold = 0.85
+	cfg.InferenceWorkers = 2
+	cfg.InferenceTimeout = 100 * time.Millisecond
+
+	engine, err := inference.NewLayaEngine(cfg, 15)
+	if err != nil {
+		t.Fatalf("NewLayaEngine: %v", err)
+	}
+	defer engine.Shutdown()
+
+	router, err := NewRouter(cfg, engine)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	if got := router.Registry().Snapshot().Len(); got != total {
+		t.Fatalf("registry len = %d, want %d", got, total)
+	}
+
+	// Disable node-00..node-18 so only node-19 remains eligible; traffic must go exclusively to node-19.
+	snap := router.Registry().Snapshot()
+	for i := 0; i < total-1; i++ {
+		if err := router.Registry().SetAdminState(snap.All[i].ID, backend.AdminDisabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/health-test", nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("X-Backend"); got != "node-19" {
+			t.Fatalf("routed to %q, want node-19", got)
+		}
 	}
 }
