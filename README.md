@@ -1,4 +1,4 @@
-# L7 Load Balancer — Hybrid Intelligent L7 Traffic Management Platform
+# L7 Load Balancer Hybrid Intelligent L7 Traffic Management Platform
 
 A standalone, discovery-driven Layer 7 reverse proxy and intelligent traffic management platform written in Go, preserving embedded **ONNX Runtime** inference for **Laya Typed Decisions** routing and AI WAF interception alongside deterministic routing, health monitoring, circuit breakers, service discovery, security policies, Prometheus observability, and operational intelligence.
 
