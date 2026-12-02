@@ -24,7 +24,15 @@ Measured with `k6 run benchmark/k6_test.js` (`30 VUs`, `10s` per mode, `CGO_ENAB
 | Mode | Throughput (RPS) | Total Reqs (10s) | p50 Latency | p95 Latency | p99 Latency | Goroutines | Heap Alloc | Notes |
 |---|---|---|---|---|---|---|---|---|
 | Pure Round-Robin (`-ai=false`) | `4,582.90 req/s` | `45,863` | `4.26 ms` | `14.10 ms` | `25.52 ms` | `94` | `8.07 MB` | `30,576` 2xx + `15,287` 403 (`quarantine` selected by RR every 3rd request) |
-| Complete Platform + AI (`-ai=true`) | `8,723.44 req/s` | `87,290` | `2.36 ms` | `7.94 ms` | `12.51 ms` | `76` | `5.28 MB` | `100.00%` check pass (`36,138` 2xx proxied + `51,152` AI WAF 403 drops; `0` timeouts/errors) |
+| Complete Platform + AI (`-ai=true`, 10s) | `8,723.44 req/s` | `87,290` | `2.36 ms` | `7.94 ms` | `12.51 ms` | `76` | `5.28 MB` | `100.00%` check pass (`36,138` 2xx proxied + `51,152` AI WAF 403 drops; `0` timeouts/errors) |
+| Complete Platform + AI (`-ai=true`, 20s Dashboard) | `7,332.86 req/s` | `146,703` | `2.93 ms` | `9.72 ms` | `14.98 ms` | `—` | `—` | `100.00%` check pass (`60,642` 2xx proxied + `86,061` AI WAF 403 drops; `0` timeouts/errors) |
+
+### Grafana k6 Web Dashboard Visuals (20s AI + WAF Run)
+
+![k6 v2 Overview](../assets/k6_v2_overview.png)
+![k6 v2 VUs and Transfer Rate](../assets/k6_v2_vus_transfer.png)
+![k6 v2 Timings](../assets/k6_v2_timings.png)
+![k6 v2 Summary](../assets/k6_v2_summary.png)
 
 ---
 
