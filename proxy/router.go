@@ -4,7 +4,6 @@ package proxy
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"log"
 	"net"
@@ -20,6 +19,7 @@ import (
 	"github.com/l7-loadbalancer/backend"
 	"github.com/l7-loadbalancer/config"
 	"github.com/l7-loadbalancer/inference"
+	"github.com/l7-loadbalancer/routing"
 )
 
 // ────────────────────────────────────────────────
@@ -170,8 +170,9 @@ type Router struct {
 	registry  *backend.Registry
 	breakers  *backend.CircuitBreakerManager
 	health    *backend.HealthMonitor
+	drainer   *backend.Drainer
+	pipeline  *routing.Pipeline
 	proxyPool sync.Map // map[string]*BackendProxy keyed by backend ID
-	rrCounter atomic.Uint64
 	Metrics   RouterMetrics
 }
 
@@ -213,6 +214,8 @@ func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg
 	}
 	breakers := backend.NewCircuitBreakerManager(cfg.CircuitBreakers, reg)
 	health := backend.NewHealthMonitor(cfg.Health, reg, breakers)
+	drainer := backend.NewDrainer(reg, cfg.Capacity.DrainTimeout)
+	pipeline := routing.NewPipeline(cfg, engine, breakers)
 
 	r := &Router{
 		engine:   engine,
@@ -220,6 +223,8 @@ func NewRouterWithRegistry(cfg *config.Config, engine *inference.LayaEngine, reg
 		registry: reg,
 		breakers: breakers,
 		health:   health,
+		drainer:  drainer,
+		pipeline: pipeline,
 	}
 
 	snap := reg.Snapshot()
@@ -248,6 +253,16 @@ func (r *Router) Breakers() *backend.CircuitBreakerManager {
 // HealthMonitor returns the active/passive HealthMonitor.
 func (r *Router) HealthMonitor() *backend.HealthMonitor {
 	return r.health
+}
+
+// Drainer returns the graceful backend Drainer.
+func (r *Router) Drainer() *backend.Drainer {
+	return r.drainer
+}
+
+// Pipeline returns the routing Pipeline.
+func (r *Router) Pipeline() *routing.Pipeline {
+	return r.pipeline
 }
 
 func (r *Router) getOrCreateProxy(b *backend.Backend) (*BackendProxy, error) {
@@ -321,7 +336,10 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	snap := r.registry.Snapshot()
-	selected := r.selectBackend(req, snap)
+	dec := r.pipeline.Route(routing.RouteContext{Request: req}, snap)
+	r.recordDecisionMetrics(req, dec)
+
+	selected := dec.Backend
 	if selected == nil {
 		http.Error(w, "Service Unavailable: no eligible backends", http.StatusServiceUnavailable)
 		return
@@ -356,19 +374,57 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if dec.SetCookie != nil {
+		http.SetCookie(w, dec.SetCookie)
+	}
+
 	if selected.Counters != nil {
 		selected.Counters.ActiveConnections.Add(1)
 		selected.Counters.TotalRequests.Add(1)
 		defer selected.Counters.ActiveConnections.Add(-1)
 	}
 
-	rec := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
+	rec := &statusRecorder{
+		ResponseWriter: w,
+		statusCode:     http.StatusOK,
+		counters:       selected.Counters,
+	}
 	start := time.Now()
 	bp.Proxy.ServeHTTP(rec, req)
 	elapsed := time.Since(start)
 
 	if r.health != nil {
 		r.health.RecordOutcome(selected.ID, rec.statusCode, elapsed, rec.proxyErr)
+	}
+}
+
+func (r *Router) recordDecisionMetrics(req *http.Request, dec routing.RouteDecision) {
+	if dec.InferenceTimeo {
+		r.Metrics.InferenceTimeouts.Add(1)
+	} else if dec.InferenceError {
+		r.Metrics.InferenceErrors.Add(1)
+	}
+	if dec.LowConfidence {
+		r.Metrics.LowConfidence.Add(1)
+		if r.cfg.ShadowModeEnabled {
+			featuresPtr := inference.EncodeRequest(req)
+			shadowFeatures := sanitizeFeatures(*featuresPtr)
+			inference.PutFeatureVector(featuresPtr)
+
+			select {
+			case shadowQueue <- shadowRequest{
+				Features:  shadowFeatures,
+				TopProb:   dec.Confidence,
+				Timestamp: time.Now(),
+			}:
+			default:
+			}
+		}
+	}
+	if dec.Strategy == routing.AlgoAI && !dec.Fallback {
+		r.Metrics.AIRouted.Add(1)
+	} else if dec.Backend != nil {
+		r.Metrics.FallbackRouted.Add(1)
 	}
 }
 
@@ -384,122 +440,13 @@ func (r *Router) firstAllowedFallback(snap *backend.BackendSnapshot, excludeID s
 	return nil
 }
 
-// selectBackend uses AI inference over <= 15 ranked candidates when enabled and
-// confident; otherwise falls back to Round-Robin over eligible backends.
-func (r *Router) selectBackend(req *http.Request, snap *backend.BackendSnapshot) *backend.Backend {
-	if r.cfg.EnableAIRouting && r.engine != nil {
-		if b := r.aiRoute(req, snap); b != nil {
-			return b
-		}
-	}
-	return r.roundRobin(snap)
-}
-
-// aiRoute selects up to 15 eligible candidates, runs inference, applies calibrated softmax,
-// and checks the confidence threshold.
-func (r *Router) aiRoute(req *http.Request, snap *backend.BackendSnapshot) *backend.Backend {
-	candidates, _ := backend.SelectCandidates(snap, backend.DefaultMaxONNXCandidates)
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	schemas := make([]inference.CandidateSchema, len(candidates))
-	for i, c := range candidates {
-		schemas[i] = c.Schema
-	}
-
-	logits, err := r.engine.InferCandidates(req.Context(), req, schemas)
-	if err != nil {
-		if context.DeadlineExceeded.Error() == err.Error() || isTimeout(err) {
-			r.Metrics.InferenceTimeouts.Add(1)
-		} else {
-			r.Metrics.InferenceErrors.Add(1)
-		}
-		r.Metrics.FallbackRouted.Add(1)
-		return nil // caller uses Round-Robin
-	}
-
-	_, topIdx, topProb := inference.CalibratedSoftmax(logits, r.cfg.Temperature)
-
-	if topProb < r.cfg.ConfidenceThreshold {
-		r.Metrics.LowConfidence.Add(1)
-		r.Metrics.FallbackRouted.Add(1)
-
-		// Continuous Feedback Loop: Log to Shadow Mode asynchronously (if enabled)
-		if r.cfg.ShadowModeEnabled {
-			featuresPtr := inference.EncodeRequest(req)
-			shadowFeatures := sanitizeFeatures(*featuresPtr)
-			inference.PutFeatureVector(featuresPtr)
-
-			select {
-			case shadowQueue <- shadowRequest{
-				Features:  shadowFeatures,
-				TopProb:   topProb,
-				Timestamp: time.Now(),
-			}:
-			default:
-				// Queue is full, drop the log so we don't block the proxy
-			}
-		}
-
-		return nil
-	}
-
-	if topIdx < 0 || topIdx >= len(candidates) {
-		r.Metrics.InferenceErrors.Add(1)
-		r.Metrics.FallbackRouted.Add(1)
-		return nil
-	}
-
-	chosen := candidates[topIdx].Backend
-	if !chosen.IsEligible() {
-		r.Metrics.FallbackRouted.Add(1)
-		return nil
-	}
-
-	r.Metrics.AIRouted.Add(1)
-	return chosen
-}
-
-// roundRobin performs a simple atomic counter-based round-robin selection over eligible backends.
-func (r *Router) roundRobin(snap *backend.BackendSnapshot) *backend.Backend {
-	eligible := snap.Eligible
-	if len(eligible) == 0 {
-		return nil
-	}
-	idx := r.rrCounter.Add(1) - 1
-	r.Metrics.FallbackRouted.Add(1)
-	return eligible[idx%uint64(len(eligible))]
-}
-
-// isTimeout checks if an error contains timeout-related messages.
-func isTimeout(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	return contains(s, "timeout") || contains(s, "deadline")
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && searchString(s, substr)
-}
-
-func searchString(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
-}
-
 // statusRecorder captures upstream HTTP status codes and transport errors
 // while preserving Flusher and Hijacker interfaces for streaming/WebSockets.
 type statusRecorder struct {
 	http.ResponseWriter
 	statusCode int
 	proxyErr   error
+	counters   *backend.RuntimeCounters
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -514,10 +461,35 @@ func (s *statusRecorder) Flush() {
 }
 
 func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := s.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
+	h, ok := s.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
 	}
-	return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
+	conn, rw, err := h.Hijack()
+	if err != nil {
+		return conn, rw, err
+	}
+	if s.counters != nil {
+		s.counters.HijackedConns.Add(1)
+		return &hijackedConn{Conn: conn, counters: s.counters}, rw, nil
+	}
+	return conn, rw, nil
+}
+
+type hijackedConn struct {
+	net.Conn
+	counters  *backend.RuntimeCounters
+	closeOnce sync.Once
+}
+
+func (h *hijackedConn) Close() error {
+	err := h.Conn.Close()
+	h.closeOnce.Do(func() {
+		if h.counters != nil {
+			h.counters.HijackedConns.Add(-1)
+		}
+	})
+	return err
 }
 
 // proxyErrorHandler handles backend connection failures.

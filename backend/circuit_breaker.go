@@ -64,6 +64,48 @@ func (m *CircuitBreakerManager) State(id string) CircuitState {
 	return CircuitClosed
 }
 
+// CanRoute reports whether backend id is eligible for selection without
+// consuming a HALF_OPEN probe slot. Expired OPEN circuits promote to HALF_OPEN.
+func (m *CircuitBreakerManager) CanRoute(id string) bool {
+	if !m.cfg.Enabled {
+		return true
+	}
+
+	var syncState *CircuitState
+	m.mu.Lock()
+	ent, ok := m.entries[id]
+	if !ok {
+		m.mu.Unlock()
+		return true
+	}
+	now := m.nowFn()
+	allowed := true
+
+	switch ent.state {
+	case CircuitClosed:
+		allowed = true
+	case CircuitOpen:
+		if now.Sub(ent.openedAt) >= m.cfg.OpenDuration {
+			ent.state = CircuitHalfOpen
+			ent.halfOpenInFlight = 0
+			ent.halfOpenSuccesses = 0
+			s := CircuitHalfOpen
+			syncState = &s
+			allowed = true
+		} else {
+			allowed = false
+		}
+	case CircuitHalfOpen:
+		allowed = ent.halfOpenInFlight < m.cfg.HalfOpenMaxProbes
+	}
+	m.mu.Unlock()
+
+	if syncState != nil && m.registry != nil {
+		_ = m.registry.SetCircuitState(id, *syncState)
+	}
+	return allowed
+}
+
 // AllowRequest checks whether a request (or probe) is permitted for backend id.
 // Expired OPEN circuits transition to HALF_OPEN automatically.
 func (m *CircuitBreakerManager) AllowRequest(id string) bool {

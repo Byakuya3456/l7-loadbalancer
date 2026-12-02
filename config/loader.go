@@ -75,6 +75,26 @@ type YAMLConfig struct {
 		OpenDuration        *time.Duration `yaml:"open_duration"`
 		HalfOpenMaxProbes   *int           `yaml:"half_open_max_probes"`
 	} `yaml:"circuit_breakers"`
+
+	Routing *struct {
+		Algorithm         *string `yaml:"algorithm"`
+		FallbackAlgorithm *string `yaml:"fallback_algorithm"`
+		TopologyAware     *bool   `yaml:"topology_aware"`
+		LocalRegion       *string `yaml:"local_region"`
+		LocalZone         *string `yaml:"local_zone"`
+	} `yaml:"routing"`
+
+	Sessions *struct {
+		Strategy   *string        `yaml:"strategy"`
+		CookieName *string        `yaml:"cookie_name"`
+		TTL        *time.Duration `yaml:"ttl"`
+		MaxEntries *int           `yaml:"max_entries"`
+	} `yaml:"sessions"`
+
+	Capacity *struct {
+		MetricStaleAfter *time.Duration `yaml:"metric_stale_after"`
+		DrainTimeout     *time.Duration `yaml:"drain_timeout"`
+	} `yaml:"capacity"`
 }
 
 // LoadFromYAML reads a YAML configuration file and overlays any explicitly set
@@ -254,6 +274,48 @@ func applyYAML(cfg *Config, yc *YAMLConfig) {
 		}
 		if yc.CircuitBreakers.HalfOpenMaxProbes != nil {
 			cfg.CircuitBreakers.HalfOpenMaxProbes = *yc.CircuitBreakers.HalfOpenMaxProbes
+		}
+	}
+
+	if yc.Routing != nil {
+		if yc.Routing.Algorithm != nil {
+			cfg.Routing.Algorithm = *yc.Routing.Algorithm
+		}
+		if yc.Routing.FallbackAlgorithm != nil {
+			cfg.Routing.FallbackAlgorithm = *yc.Routing.FallbackAlgorithm
+		}
+		if yc.Routing.TopologyAware != nil {
+			cfg.Routing.TopologyAware = *yc.Routing.TopologyAware
+		}
+		if yc.Routing.LocalRegion != nil {
+			cfg.Routing.LocalRegion = *yc.Routing.LocalRegion
+		}
+		if yc.Routing.LocalZone != nil {
+			cfg.Routing.LocalZone = *yc.Routing.LocalZone
+		}
+	}
+
+	if yc.Sessions != nil {
+		if yc.Sessions.Strategy != nil {
+			cfg.Sessions.Strategy = *yc.Sessions.Strategy
+		}
+		if yc.Sessions.CookieName != nil {
+			cfg.Sessions.CookieName = *yc.Sessions.CookieName
+		}
+		if yc.Sessions.TTL != nil {
+			cfg.Sessions.TTL = *yc.Sessions.TTL
+		}
+		if yc.Sessions.MaxEntries != nil {
+			cfg.Sessions.MaxEntries = *yc.Sessions.MaxEntries
+		}
+	}
+
+	if yc.Capacity != nil {
+		if yc.Capacity.MetricStaleAfter != nil {
+			cfg.Capacity.MetricStaleAfter = *yc.Capacity.MetricStaleAfter
+		}
+		if yc.Capacity.DrainTimeout != nil {
+			cfg.Capacity.DrainTimeout = *yc.Capacity.DrainTimeout
 		}
 	}
 }

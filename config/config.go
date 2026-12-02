@@ -102,6 +102,38 @@ type Config struct {
 
 	// CircuitBreakers configures per-backend circuit breaker thresholds.
 	CircuitBreakers CircuitBreakerConfig `json:"circuit_breakers"`
+
+	// Routing configures algorithm selection, topology preferences, and fallback.
+	Routing RoutingConfig `json:"routing"`
+
+	// Sessions configures optional bounded session affinity.
+	Sessions SessionConfig `json:"sessions"`
+
+	// Capacity configures capacity-aware metric freshness and drain defaults.
+	Capacity CapacityConfig `json:"capacity"`
+}
+
+// RoutingConfig configures routing algorithms and topology awareness.
+type RoutingConfig struct {
+	Algorithm         string `json:"algorithm"`          // "ai", "round_robin", "weighted", "least_connections", "capacity"
+	FallbackAlgorithm string `json:"fallback_algorithm"` // "round_robin", "weighted", "least_connections", "capacity"
+	TopologyAware     bool   `json:"topology_aware"`
+	LocalRegion       string `json:"local_region"`
+	LocalZone         string `json:"local_zone"`
+}
+
+// SessionConfig controls optional session persistence.
+type SessionConfig struct {
+	Strategy   string        `json:"strategy"` // "none", "client_ip", "cookie"
+	CookieName string        `json:"cookie_name"`
+	TTL        time.Duration `json:"ttl"`
+	MaxEntries int           `json:"max_entries"`
+}
+
+// CapacityConfig controls capacity-aware routing and draining timeouts.
+type CapacityConfig struct {
+	MetricStaleAfter time.Duration `json:"metric_stale_after"`
+	DrainTimeout     time.Duration `json:"drain_timeout"`
 }
 
 // HealthConfig controls active and passive backend health checks.
@@ -179,6 +211,21 @@ func DefaultConfig() *Config {
 			ConsecutiveFailures: 5,
 			OpenDuration:        15 * time.Second,
 			HalfOpenMaxProbes:   3,
+		},
+		Routing: RoutingConfig{
+			Algorithm:         "ai",
+			FallbackAlgorithm: "round_robin",
+			TopologyAware:     true,
+		},
+		Sessions: SessionConfig{
+			Strategy:   "none",
+			CookieName: "l7lb_affinity",
+			TTL:        30 * time.Minute,
+			MaxEntries: 10000,
+		},
+		Capacity: CapacityConfig{
+			MetricStaleAfter: 30 * time.Second,
+			DrainTimeout:     15 * time.Second,
 		},
 	}
 }
