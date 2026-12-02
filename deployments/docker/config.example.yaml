@@ -1,0 +1,65 @@
+server:
+  listen_addr: ":8080"
+  max_idle_conns_per_host: 1000
+  max_request_body_size: 10485760
+  graceful_shutdown_timeout: 30s
+
+ai:
+  enabled: true
+  model_path: "models/laya_typed_decisions.int8.onnx"
+  tokenizer_path: "laya-typed-decisions/tokenizer/tokenizer.json"
+  workers: 4
+  timeout: 10ms
+  confidence_threshold: 0.85
+  temperature: 1.0
+  cache_size: 4096
+  cache_ttl: 10s
+  debug: false
+
+routing:
+  algorithm: "ai"
+  fallback_algorithm: "round_robin"
+  topology_aware: true
+
+sessions:
+  strategy: "none"
+  cookie_name: "l7lb_affinity"
+  ttl: 30m
+  max_entries: 10000
+
+health:
+  active_enabled: true
+  interval: 5s
+  timeout: 2s
+  path: "/healthz"
+  failure_threshold: 3
+  recovery_threshold: 2
+  passive_enabled: true
+  passive_window: 30s
+  passive_error_threshold: 0.5
+  passive_min_samples: 10
+
+circuit_breakers:
+  enabled: true
+  consecutive_failures: 5
+  open_duration: 15s
+  half_open_max_probes: 3
+
+security:
+  allow_private_backends: true
+  allowed_backend_schemes: ["http", "https"]
+  rate_limit:
+    enabled: false
+    rate_per_sec: 100
+    burst: 200
+    max_clients: 10000
+
+admin:
+  enabled: true
+  listen_addr: "127.0.0.1:9090"
+
+intelligence:
+  enabled: true
+  mode: "recommend_only"
+  explanation_history: 256
+  analysis_interval: 10s

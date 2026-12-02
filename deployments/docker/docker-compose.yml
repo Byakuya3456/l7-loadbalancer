@@ -1,0 +1,26 @@
+services:
+  l7-lb:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - LB_BACKENDS=gpu_cluster=http://backend-gpu:9001,standard_nodes=http://backend-std:9002,quarantine=http://127.0.0.1:9003
+    depends_on:
+      - backend-gpu
+      - backend-std
+
+  backend-gpu:
+    image: golang:1.26-bookworm
+    working_dir: /src
+    volumes:
+      - ../..:/src
+    command: ["go", "run", "./testutil/dummy_backend.go", "-port", "9001"]
+
+  backend-std:
+    image: golang:1.26-bookworm
+    working_dir: /src
+    volumes:
+      - ../..:/src
+    command: ["go", "run", "./testutil/dummy_backend.go", "-port", "9002"]

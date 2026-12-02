@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: l7-loadbalancer-config
+  namespace: default
+data:
+  config.yaml: |
+    server:
+      listen_addr: ":8080"
+    ai:
+      enabled: true
+      model_path: "/app/models/laya_typed_decisions.int8.onnx"
+      tokenizer_path: "/app/laya-typed-decisions/tokenizer/tokenizer.json"
+      workers: 4
+      timeout: 10ms
+      confidence_threshold: 0.85
+    routing:
+      algorithm: "ai"
+      fallback_algorithm: "round_robin"
+      topology_aware: true
+    discovery:
+      kubernetes:
+        enabled: true
+        namespaces: ["default"]
+        resync_interval: 30s
+    security:
+      allow_private_backends: true
+    admin:
+      enabled: true
+      listen_addr: "127.0.0.1:9090"
+    intelligence:
+      enabled: true
+      mode: "recommend_only"

@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: l7-loadbalancer
+  namespace: default
+  labels:
+    app: l7-loadbalancer
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: l7-loadbalancer
+  template:
+    metadata:
+      labels:
+        app: l7-loadbalancer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: l7-loadbalancer
+      containers:
+        - name: l7-lb
+          image: l7-loadbalancer:v2
+          args:
+            - "-config"
+            - "/etc/l7lb/config.yaml"
+            - "-ort-lib"
+            - "/usr/lib/libonnxruntime.so"
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/l7lb
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+      volumes:
+        - name: config
+          configMap:
+            name: l7-loadbalancer-config
